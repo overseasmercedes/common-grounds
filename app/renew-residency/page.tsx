@@ -1,960 +1,1039 @@
 
 "use client";
 
-// Import the tools needed for our renewal page.
-
-import {
-  Suspense,
-  useEffect,
-  useState,
-} from "react";
-
-import {
-  useRouter,
-  useSearchParams,
-} from "next/navigation";
-
+import { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 
 import { createClient } from "@/lib/supabase/client";
 
-import type {
-  LeaseType,
+import {
+    getMyRenewableResidencies,
+    getMyUpcomingLeases,
+    type RenewableResidency,
+    type UpcomingLease,
+    type LeaseType,
 } from "@/lib/community/membership";
 
 
 // --------------------------------------------------
-// DEFINE RENEWABLE RESIDENCY INFORMATION
+// DATE HELPERS
 // --------------------------------------------------
 
-type RenewableResidency = {
+// Get today's date using the database's time zone.
 
-  residency_id: string;
-  community_id: string;
-  community_name: string;
-  unit_number: string;
+function getToday() {
 
-  lease_type: LeaseType;
-  lease_start_date: string;
-  lease_end_date: string | null;
-
-  verified_at: string;
-  last_confirmed_at: string | null;
-  verification_expires_at: string;
-
-  renewal_opens_at: string;
-  is_expired: boolean;
-  can_renew: boolean;
-
-};
+    return new Date().toISOString().slice(0, 10);
+}
 
 
-// --------------------------------------------------
-// FORMAT VERIFICATION DATES
-// --------------------------------------------------
+// Display a readable date.
 
 function formatDate(value: string) {
 
-  return new Date(value).toLocaleDateString(
-
-    "en-US",
-
-    {
-
-      month: "long",
-      day: "numeric",
-      year: "numeric",
-      timeZone: "UTC",
-
-    }
-
-  );
-
+    return new Date(
+        value.length === 10
+            ? `${value}T00:00:00Z`
+            : value
+    ).toLocaleDateString("en-US", {
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+        timeZone: "UTC",
+    });
 }
 
 
 // --------------------------------------------------
-// CREATE THE RENEWAL FORM
+// RENEWAL FORM
 // --------------------------------------------------
 
-function RenewResidencyForm() {
+function RenewalForm() {
 
-  const router = useRouter();
+    const searchParams = useSearchParams();
 
-  const searchParams = useSearchParams();
-
-
-  // Identify which residency the user wants to renew.
-
-  const residencyId = searchParams.get("residency");
+    const residencyId = searchParams.get("residency");
 
 
-  // Store the existing residency information.
+    // Store the resident's current information.
 
-  const [residency, setResidency] =
-    useState<RenewableResidency | null>(null);
+    const [residency, setResidency] =
+        useState<RenewableResidency | null>(null);
 
-
-  // Store the updated lease information.
-
-  const [leaseType, setLeaseType] =
-    useState<LeaseType>("fixed_term");
-
-  const [leaseStart, setLeaseStart] =
-    useState("");
-
-  const [leaseEnd, setLeaseEnd] =
-    useState("");
+    const [upcomingLease, setUpcomingLease] =
+        useState<UpcomingLease | null>(null);
 
 
-  // Track occupancy confirmation.
+    // Store the lease form values.
 
-  const [confirmed, setConfirmed] =
-    useState(false);
+    const [leaseType, setLeaseType] =
+        useState<LeaseType>("fixed_term");
 
+    const [leaseStartDate, setLeaseStartDate] =
+        useState("");
 
-  // Track loading, submission and errors.
+    const [leaseEndDate, setLeaseEndDate] =
+        useState("");
 
-  const [loading, setLoading] =
-    useState(true);
-
-  const [submitting, setSubmitting] =
-    useState(false);
-
-  const [error, setError] =
-    useState("");
+    const [confirmed, setConfirmed] =
+        useState(false);
 
 
-  // Store the successful renewal expiration.
+    // Store loading and submission information.
 
-  const [newExpiration, setNewExpiration] =
-    useState<string | null>(null);
+    const [loading, setLoading] =
+        useState(true);
+
+    const [saving, setSaving] =
+        useState(false);
+
+    const [error, setError] =
+        useState("");
+
+    const [success, setSuccess] =
+        useState<{
+            scheduled: boolean;
+            startDate: string;
+            expiration: string;
+        } | null>(null);
 
 
-  // Use UTC to match our database validation.
+    // Determine whether the new lease starts in the future.
 
-  const today =
-    new Date().toISOString().slice(0, 10);
+    const today = getToday();
 
+    const isFutureLease =
+        leaseStartDate !== "" &&
+        leaseStartDate > today;
 
 
 
-  // --------------------------------------------------
-  // LOAD THE RESIDENT'S RENEWAL INFORMATION
-  // --------------------------------------------------
+    // --------------------------------------------------
+    // LOAD CURRENT RESIDENCY
+    // --------------------------------------------------
 
-  useEffect(() => {
+    useEffect(() => {
 
-    let cancelled = false;
+        let cancelled = false;
 
+        async function loadResidency() {
 
-    async function loadResidency() {
+            try {
 
-      setLoading(true);
+                if (!residencyId) {
 
-      setError("");
+                    throw new Error(
+                        "No residency was selected."
+                    );
 
-      setResidency(null);
-
-      setConfirmed(false);
-
-      setNewExpiration(null);
-
-
-      try {
-
-        const supabase = createClient();
+                }
 
 
-        // Retrieve the signed-in resident's eligible records.
+                // Retrieve the resident's lease information.
 
-        const { data, error: loadError } =
-          await supabase.rpc(
+                const [residencies, upcomingLeases] =
+                    await Promise.all([
 
-            "get_my_renewable_residencies"
+                        getMyRenewableResidencies(),
 
-          );
+                        getMyUpcomingLeases(),
+
+                    ]);
 
 
-        if (loadError) {
+                const selectedResidency =
+                    residencies.find(
 
-          throw new Error(
-            "Unable to retrieve your residency information."
-          );
+                        (item) =>
+                            item.residency_id === residencyId
+
+                    );
+
+
+                if (!selectedResidency) {
+
+                    throw new Error(
+                        "This residency is not available for renewal."
+                    );
+
+                }
+
+
+                if (cancelled) return;
+
+
+                // Store the current residency.
+
+                setResidency(selectedResidency);
+
+
+                // Check whether a renewal is already scheduled.
+
+                setUpcomingLease(
+
+                    upcomingLeases.find(
+
+                        (item) =>
+                            item.residency_id === residencyId
+
+                    ) ?? null
+
+                );
+
+
+                // Prepopulate the form with current lease dates.
+
+                setLeaseType(
+                    selectedResidency.lease_type
+                );
+
+                setLeaseStartDate(
+                    selectedResidency.lease_start_date
+                );
+
+                setLeaseEndDate(
+                    selectedResidency.lease_end_date ?? ""
+                );
+
+
+            } catch (err) {
+
+                if (!cancelled) {
+
+                    setError(
+                        err instanceof Error
+                            ? err.message
+                            : "Unable to load your residency."
+                    );
+
+                }
+
+            } finally {
+
+                if (!cancelled) {
+
+                    setLoading(false);
+
+                }
+
+            }
 
         }
 
 
-        const residencies =
-          (data ?? []) as RenewableResidency[];
+        loadResidency();
 
 
-        // Find the requested residency.
-        // If no ID is supplied, use the only available record.
+        return () => {
 
-        const selected = residencyId
+            cancelled = true;
 
-          ? residencies.find(
-              (item) =>
-                item.residency_id === residencyId
-            )
+        };
 
-          : residencies.length === 1
-
-            ? residencies[0]
-
-            : undefined;
+    }, [residencyId]);
 
 
-        if (!selected) {
 
-          throw new Error(
+    // --------------------------------------------------
+    // SUBMIT RENEWAL
+    // --------------------------------------------------
 
-            "No matching residency was found. Please return to your profile."
+    async function handleSubmit(
+        event: React.FormEvent<HTMLFormElement>
+    ) {
 
-          );
+        event.preventDefault();
+
+        setError("");
+
+
+        // Prevent duplicate or ineligible submissions.
+
+        if (
+            saving ||
+            !residency ||
+            !residency.can_renew ||
+            upcomingLease
+        ) {
+
+            return;
+
+        }
+
+
+        // Require a lease start date.
+
+        if (!leaseStartDate) {
+
+            setError(
+                "Please enter your lease start date."
+            );
+
+            return;
 
         }
 
 
-        if (cancelled) return;
+        // Validate fixed-term lease dates.
 
+        if (leaseType === "fixed_term") {
 
-        // Populate the form with existing lease information.
+            if (!leaseEndDate) {
 
-        setResidency(selected);
+                setError(
+                    "Please enter your lease end date."
+                );
 
-        setLeaseType(selected.lease_type);
+                return;
 
-        setLeaseStart(selected.lease_start_date);
+            }
 
-        setLeaseEnd(selected.lease_end_date ?? "");
+            if (leaseEndDate < leaseStartDate) {
 
+                setError(
+                    "Your lease end date cannot be before your start date."
+                );
 
-      } catch (err) {
+                return;
 
-        if (!cancelled) {
+            }
 
-          setError(
+            if (leaseEndDate < getToday()) {
 
-            err instanceof Error
+                setError(
+                    "Your submitted lease has already expired."
+                );
 
-              ? err.message
+                return;
 
-              : "Unable to load residency information."
-
-          );
-
-        }
-
-      } finally {
-
-        if (!cancelled) {
-
-          setLoading(false);
+            }
 
         }
 
-      }
 
-    }
+        // Expired residents must confirm a current lease.
 
+        const scheduleRenewal =
+            leaseStartDate > getToday();
 
-    loadResidency();
 
+        if (
+            scheduleRenewal &&
+            residency.is_expired
+        ) {
 
-    // Prevent updates after leaving the page.
+            setError(
+                "Your verification has expired. Please confirm a lease that has already started."
+            );
 
-    return () => {
-
-      cancelled = true;
-
-    };
-
-  }, [residencyId]);
-
-
-
-
-  // --------------------------------------------------
-  // HANDLE LEASE TYPE CHANGES
-  // --------------------------------------------------
-
-  function changeLeaseType(value: LeaseType) {
-
-    setLeaseType(value);
-
-    setConfirmed(false);
-
-
-    // Month-to-month leases have no fixed end date.
-
-    if (value === "month_to_month") {
-
-      setLeaseEnd("");
-
-    }
-
-  }
-
-
-
-
-  // --------------------------------------------------
-  // SUBMIT THE RESIDENCY RENEWAL
-  // --------------------------------------------------
-
-  async function handleSubmit(
-    event: React.FormEvent<HTMLFormElement>
-  ) {
-
-    event.preventDefault();
-
-    setError("");
-
-
-    // Prevent duplicate submissions.
-
-    if (submitting || newExpiration) return;
-
-
-    // Confirm that renewal is available.
-
-    if (!residency || !residency.can_renew) {
-
-      setError(
-        "Your residency is not currently eligible for renewal."
-      );
-
-      return;
-
-    }
-
-
-    // Require a lease start date.
-
-    if (!leaseStart) {
-
-      setError("Please enter your lease start date.");
-
-      return;
-
-    }
-
-
-    // The lease must have already started.
-
-    if (leaseStart > today) {
-
-      setError(
-        "Your lease start date cannot be in the future."
-      );
-
-      return;
-
-    }
-
-
-    // Validate fixed-term lease information.
-
-    if (leaseType === "fixed_term") {
-
-      if (!leaseEnd) {
-
-        setError("Please enter your lease end date.");
-
-        return;
-
-      }
-
-      if (leaseEnd < leaseStart) {
-
-        setError(
-          "Your lease end date cannot precede your start date."
-        );
-
-        return;
-
-      }
-
-      if (leaseEnd < today) {
-
-        setError(
-          "Please enter a lease that has not expired."
-        );
-
-        return;
-
-      }
-
-    }
-
-
-    // Require explicit occupancy confirmation.
-
-    if (!confirmed) {
-
-      setError(
-        "Please confirm that you still live in this apartment."
-      );
-
-      return;
-
-    }
-
-
-    setSubmitting(true);
-
-
-    try {
-
-      const supabase = createClient();
-
-
-      // Submit the renewal through our secure database function.
-
-      const { data, error: renewalError } =
-        await supabase.rpc(
-
-          "renew_my_residency",
-
-          {
-
-            p_residency_id:
-              residency.residency_id,
-
-            p_lease_type:
-              leaseType,
-
-            p_lease_start_date:
-              leaseStart,
-
-            p_lease_end_date:
-
-              leaseType === "fixed_term"
-
-                ? leaseEnd
-
-                : null,
-
-            p_confirm_occupancy:
-              confirmed,
-
-          }
-
-        );
-
-
-      // Display safe validation errors from our database.
-
-      if (renewalError) {
-
-        if (renewalError.code === "P0001") {
-
-          throw new Error(renewalError.message);
+            return;
 
         }
 
-        throw new Error(
-          "Unable to renew your residency. Please try again."
-        );
 
-      }
+        // Require confirmation of continued residency.
 
+        if (!confirmed) {
 
-      // Store the new verification expiration.
+            setError(
+                "Please confirm that you still live here."
+            );
 
-      if (typeof data !== "string") {
+            return;
 
-        throw new Error(
-          "Unable to confirm your renewal. Please check your profile."
-        );
-
-      }
-
-      setNewExpiration(data);
+        }
 
 
-    } catch (err) {
+        setSaving(true);
 
-      setError(
 
-        err instanceof Error
+        try {
 
-          ? err.message
+            const supabase = createClient();
 
-          : "Unable to renew your residency."
 
-      );
+            // Choose immediate or scheduled renewal.
 
-    } finally {
+            const functionName = scheduleRenewal
 
-      setSubmitting(false);
+                ? "schedule_my_upcoming_lease"
+
+                : "renew_my_residency";
+
+
+            // Submit the lease information.
+
+            const { data, error: renewalError } =
+                await supabase.rpc(
+
+                    functionName,
+
+                    {
+                        p_residency_id:
+                            residency.residency_id,
+
+                        p_lease_type:
+                            leaseType,
+
+                        p_lease_start_date:
+                            leaseStartDate,
+
+                        p_lease_end_date:
+                            leaseType === "fixed_term"
+                                ? leaseEndDate
+                                : null,
+
+                        p_confirm_occupancy:
+                            confirmed,
+                    }
+
+                );
+
+
+            // Display database validation messages.
+
+            if (renewalError) {
+
+                throw new Error(
+
+                    renewalError.code === "P0001"
+
+                        ? renewalError.message
+
+                        : "Unable to renew your residency. Please try again."
+
+                );
+
+            }
+
+
+            // Store the successful renewal information.
+
+            setSuccess({
+
+                scheduled: scheduleRenewal,
+
+                startDate: leaseStartDate,
+
+                expiration: data as string,
+
+            });
+
+
+        } catch (err) {
+
+            setError(
+
+                err instanceof Error
+
+                    ? err.message
+
+                    : "Unable to renew your residency."
+
+            );
+
+        } finally {
+
+            setSaving(false);
+
+        }
 
     }
 
-  }
 
 
+    // --------------------------------------------------
+    // LOADING STATE
+    // --------------------------------------------------
 
+    if (loading) {
 
-  // --------------------------------------------------
-  // RETURN TO THE PROFILE
-  // --------------------------------------------------
+        return (
+            <p className="text-sm text-gray-500">
 
-  function returnToProfile() {
+                Loading your residency...
 
-    router.replace("/profile");
+            </p>
+        );
 
-    router.refresh();
+    }
 
-  }
 
 
+    // --------------------------------------------------
+    // SUCCESS STATE
+    // --------------------------------------------------
 
+    if (success) {
 
-  // --------------------------------------------------
-  // DISPLAY THE PAGE
-  // --------------------------------------------------
+        return (
+            <div className="space-y-5">
 
-  return (
+                <div className="space-y-3 rounded-xl border border-teal-200 bg-teal-50 p-5">
 
-    <main className="flex min-h-screen items-start justify-center bg-slate-50 px-4 py-10">
+                    <h2 className="text-lg font-semibold text-teal-800">
 
-      <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-sm sm:p-8">
+                        {success.scheduled
 
+                            ? "Upcoming lease scheduled!"
 
-        {/* Return to profile */}
+                            : "Residency renewed!"}
 
-        <Link
-          href="/profile"
-          className="text-sm font-medium text-slate-500 hover:text-teal-700"
-        >
+                    </h2>
 
-          ← Back to profile
 
-        </Link>
+                    <p className="text-sm text-teal-800">
 
+                        {success.scheduled
 
-        {/* Page heading */}
+                            ? "Your new lease has been scheduled and will activate automatically on its start date."
 
-        <h1 className="mt-6 text-2xl font-bold text-teal-800">
+                            : "Your residency information has been updated successfully."}
 
-          Renew your residency
+                    </p>
 
-        </h1>
 
-        <p className="mt-2 text-sm leading-relaxed text-slate-500">
+                    {success.scheduled && (
 
-          Confirm that you still live in your community.
+                        <p className="text-sm text-teal-800">
 
-        </p>
+                            New lease begins:{" "}
 
+                            <strong>
+                                {formatDate(success.startDate)}
+                            </strong>
 
+                        </p>
 
-        {/* Loading state */}
+                    )}
 
-        {loading && (
 
-          <p className="mt-6 text-sm text-slate-500">
+                    <p className="text-sm text-teal-800">
 
-            Loading residency information...
+                        {success.scheduled
 
-          </p>
+                            ? "Scheduled verification expiration: "
 
-        )}
+                            : "Verification expires: "}
 
+                        <strong>
+                            {formatDate(success.expiration)}
+                        </strong>
 
-
-        {/* Error message */}
-
-        {error && (
-
-          <div
-            role="alert"
-            className="mt-6 rounded-xl bg-red-50 p-4 text-sm text-red-700"
-          >
-
-            {error}
-
-          </div>
-
-        )}
-
-
-
-        {/* Successful renewal */}
-
-        {newExpiration && (
-
-          <div className="mt-6 space-y-5">
-
-            <div className="rounded-xl bg-teal-50 p-5">
-
-              <h2 className="font-semibold text-teal-900">
-
-                Residency renewed!
-
-              </h2>
-
-              <p className="mt-2 text-sm text-teal-800">
-
-                Your residency verification has been
-                successfully renewed.
-
-              </p>
-
-              <p className="mt-4 text-sm text-teal-700">
-
-                New verification expiration
-
-              </p>
-
-              <p className="mt-1 text-xl font-semibold text-teal-900">
-
-                {formatDate(newExpiration)}
-
-              </p>
-
-            </div>
-
-            <button
-              type="button"
-              onClick={returnToProfile}
-              className="w-full rounded-xl bg-teal-700 px-4 py-3 text-sm font-medium text-white hover:bg-teal-800"
-            >
-
-              Return to profile
-
-            </button>
-
-          </div>
-
-        )}
-
-
-
-        {/* Existing residency information */}
-
-        {!loading && residency && !newExpiration && (
-
-          <div className="mt-6 space-y-6">
-
-            <div className="rounded-xl bg-teal-50 p-4">
-
-              <h2 className="font-semibold text-teal-900">
-
-                {residency.community_name}
-
-              </h2>
-
-              <p className="mt-1 text-sm text-teal-800">
-
-                Apartment {residency.unit_number}
-
-              </p>
-
-              <div className="mt-4 border-t border-teal-200 pt-3">
-
-                <p className="text-xs text-teal-700">
-
-                  Verification expiration
-
-                </p>
-
-                <p className="mt-1 font-medium text-teal-900">
-
-                  {formatDate(
-                    residency.verification_expires_at
-                  )}
-
-                </p>
-
-              </div>
-
-            </div>
-
-
-
-            {/* Renewal window has not opened */}
-
-            {!residency.can_renew && (
-
-              <div className="rounded-xl bg-slate-50 p-4">
-
-                <h3 className="font-medium text-slate-800">
-
-                  Renewal is not available yet
-
-                </h3>
-
-                <p className="mt-2 text-sm text-slate-600">
-
-                  Your renewal window opens on{" "}
-
-                  {formatDate(
-                    residency.renewal_opens_at
-                  )}.
-
-                </p>
-
-                <p className="mt-2 text-sm text-slate-500">
-
-                  Your current community access remains active.
-
-                </p>
-
-              </div>
-
-            )}
-
-
-
-            {/* Renewal form */}
-
-            {residency.can_renew && (
-
-              <form
-                onSubmit={handleSubmit}
-                className="space-y-5"
-              >
-
-                {/* Expired residency notice */}
-
-                {residency.is_expired && (
-
-                  <div className="rounded-xl bg-amber-50 p-4 text-sm leading-relaxed text-amber-900">
-
-                    Your residency verification has expired.
-                    Complete your renewal to restore
-                    community access.
-
-                  </div>
-
-                )}
-
-
-                <h3 className="font-semibold text-slate-900">
-
-                  Current lease information
-
-                </h3>
-
-
-                {/* Lease type selection */}
-
-                <fieldset className="space-y-3">
-
-                  <legend className="mb-2 text-sm font-medium text-slate-700">
-
-                    Lease type
-
-                  </legend>
-
-                  <label className="flex items-center gap-3 rounded-xl border border-slate-200 p-3 text-sm text-slate-700">
-
-                    <input
-                      type="radio"
-                      name="leaseType"
-                      checked={leaseType === "fixed_term"}
-                      onChange={() =>
-                        changeLeaseType("fixed_term")
-                      }
-                      disabled={submitting}
-                      className="accent-teal-700"
-                    />
-
-                    Fixed-term lease
-
-                  </label>
-
-                  <label className="flex items-center gap-3 rounded-xl border border-slate-200 p-3 text-sm text-slate-700">
-
-                    <input
-                      type="radio"
-                      name="leaseType"
-                      checked={leaseType === "month_to_month"}
-                      onChange={() =>
-                        changeLeaseType("month_to_month")
-                      }
-                      disabled={submitting}
-                      className="accent-teal-700"
-                    />
-
-                    Month-to-month
-
-                  </label>
-
-                </fieldset>
-
-
-                {/* Lease start date */}
-
-                <div>
-
-                  <label
-                    htmlFor="leaseStart"
-                    className="mb-2 block text-sm font-medium text-slate-700"
-                  >
-
-                    Lease start date
-
-                  </label>
-
-                  <input
-                    id="leaseStart"
-                    type="date"
-                    value={leaseStart}
-                    max={today}
-                    required
-                    disabled={submitting}
-                    onChange={(event) => {
-
-                      setLeaseStart(event.target.value);
-
-                      setConfirmed(false);
-
-                    }}
-                    className="w-full rounded-xl border border-slate-300 px-4 py-3 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
-                  />
+                    </p>
 
                 </div>
 
 
-                {/* Lease end date for fixed-term leases */}
+                <Link
+                    href="/profile"
+                    className="block rounded-lg bg-teal-700 px-4 py-3 text-center font-medium text-white hover:bg-teal-800"
+                >
 
-                {leaseType === "fixed_term" && (
+                    Return to profile
 
-                  <div>
+                </Link>
+
+            </div>
+        );
+
+    }
+
+
+
+    // --------------------------------------------------
+    // UNAVAILABLE RESIDENCY
+    // --------------------------------------------------
+
+    if (!residency) {
+
+        return (
+            <div className="space-y-4">
+
+                <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
+
+                    {error || "Residency unavailable."}
+
+                </p>
+
+                <Link
+                    href="/profile"
+                    className="text-sm font-medium text-teal-700"
+                >
+
+                    Return to profile
+
+                </Link>
+
+            </div>
+        );
+
+    }
+
+
+
+    // --------------------------------------------------
+    // RENEWAL ALREADY SCHEDULED
+    // --------------------------------------------------
+
+    if (upcomingLease) {
+
+        return (
+            <div className="space-y-4">
+
+                <div className="space-y-2 rounded-lg bg-teal-50 p-4 text-sm text-teal-800">
+
+                    <h2 className="font-semibold">
+
+                        Renewal already scheduled
+
+                    </h2>
+
+                    <p>
+
+                        Your scheduled lease begins{" "}
+
+                        {formatDate(
+                            upcomingLease.lease_start_date
+                        )}.
+
+                    </p>
+
+                    <p>
+
+                        No additional renewal is available
+                        while this lease is scheduled.
+
+                    </p>
+
+                </div>
+
+                <Link
+                    href="/profile"
+                    className="text-sm font-medium text-teal-700"
+                >
+
+                    Return to profile
+
+                </Link>
+
+            </div>
+        );
+
+    }
+
+
+
+    // --------------------------------------------------
+    // RENEWAL WINDOW NOT OPEN
+    // --------------------------------------------------
+
+    if (!residency.can_renew) {
+
+        return (
+            <div className="space-y-4">
+
+                <p className="rounded-lg bg-gray-100 p-4 text-sm text-gray-600">
+
+                    Your renewal window opens{" "}
+
+                    {formatDate(
+                        residency.renewal_opens_at
+                    )}.
+
+                </p>
+
+                <Link
+                    href="/profile"
+                    className="text-sm font-medium text-teal-700"
+                >
+
+                    Return to profile
+
+                </Link>
+
+            </div>
+        );
+
+    }
+
+
+
+    // --------------------------------------------------
+    // DISPLAY RENEWAL FORM
+    // --------------------------------------------------
+
+    return (
+        <form
+            onSubmit={handleSubmit}
+            className="space-y-5"
+        >
+
+            {/* Current community information */}
+
+            <div className="space-y-1 rounded-lg bg-gray-50 p-4">
+
+                <h2 className="font-semibold text-gray-900">
+
+                    {residency.community_name}
+
+                </h2>
+
+                <p className="text-sm text-gray-500">
+
+                    Apartment {residency.unit_number}
+
+                </p>
+
+                <p className="text-sm text-gray-500">
+
+                    Current verification expires{" "}
+
+                    {formatDate(
+                        residency.verification_expires_at
+                    )}
+
+                </p>
+
+            </div>
+
+
+            {/* Expired verification notice */}
+
+            {residency.is_expired && (
+
+                <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
+
+                    Your verification has expired.
+                    Confirm your current lease to restore
+                    community access.
+
+                </p>
+
+            )}
+
+
+            {/* Lease type */}
+
+            <div className="space-y-2">
+
+                <label
+                    htmlFor="leaseType"
+                    className="block text-sm font-medium text-gray-700"
+                >
+
+                    Lease type
+
+                </label>
+
+                <select
+                    id="leaseType"
+                    value={leaseType}
+                    disabled={saving}
+                    onChange={(event) => {
+
+                        const newType =
+                            event.target.value as LeaseType;
+
+                        setLeaseType(newType);
+
+                        setConfirmed(false);
+
+                        if (newType === "month_to_month") {
+
+                            setLeaseEndDate("");
+
+                        }
+
+                    }}
+                    className="w-full rounded-lg border border-gray-300 bg-white px-3 py-3 text-gray-900"
+                >
+
+                    <option value="fixed_term">
+
+                        Fixed-term lease
+
+                    </option>
+
+                    <option value="month_to_month">
+
+                        Month-to-month
+
+                    </option>
+
+                </select>
+
+            </div>
+
+
+            {/* Lease start date */}
+
+            <div className="space-y-2">
+
+                <label
+                    htmlFor="leaseStartDate"
+                    className="block text-sm font-medium text-gray-700"
+                >
+
+                    Lease start date
+
+                </label>
+
+                <input
+                    id="leaseStartDate"
+                    type="date"
+                    required
+                    disabled={saving}
+                    value={leaseStartDate}
+                    max={
+                        residency.is_expired
+                            ? today
+                            : undefined
+                    }
+                    onChange={(event) => {
+
+                        setLeaseStartDate(
+                            event.target.value
+                        );
+
+                        setConfirmed(false);
+
+                    }}
+                    className="w-full rounded-lg border border-gray-300 px-3 py-3 text-gray-900"
+                />
+
+                <p className="text-xs text-gray-500">
+
+                    Enter the start date of your current
+                    or newly renewed lease.
+
+                </p>
+
+            </div>
+
+
+            {/* Lease end date */}
+
+            {leaseType === "fixed_term" && (
+
+                <div className="space-y-2">
 
                     <label
-                      htmlFor="leaseEnd"
-                      className="mb-2 block text-sm font-medium text-slate-700"
+                        htmlFor="leaseEndDate"
+                        className="block text-sm font-medium text-gray-700"
                     >
 
-                      Lease end date
+                        Lease end date
 
                     </label>
 
                     <input
-                      id="leaseEnd"
-                      type="date"
-                      value={leaseEnd}
-                      min={today}
-                      required
-                      disabled={submitting}
-                      onChange={(event) => {
+                        id="leaseEndDate"
+                        type="date"
+                        required
+                        disabled={saving}
+                        value={leaseEndDate}
+                        min={
+                            leaseStartDate > today
+                                ? leaseStartDate
+                                : today
+                        }
+                        onChange={(event) => {
 
-                        setLeaseEnd(event.target.value);
+                            setLeaseEndDate(
+                                event.target.value
+                            );
 
-                        setConfirmed(false);
+                            setConfirmed(false);
 
-                      }}
-                      className="w-full rounded-xl border border-slate-300 px-4 py-3 text-sm text-slate-900 focus:border-teal-600 focus:outline-none"
+                        }}
+                        className="w-full rounded-lg border border-gray-300 px-3 py-3 text-gray-900"
                     />
 
-                  </div>
-
-                )}
-
-
-                {/* Occupancy confirmation */}
-
-                <label className="flex items-start gap-3 rounded-xl bg-slate-50 p-4">
-
-                  <input
-                    type="checkbox"
-                    checked={confirmed}
-                    disabled={submitting}
-                    onChange={(event) =>
-                      setConfirmed(event.target.checked)
-                    }
-                    className="mt-1 h-4 w-4 shrink-0 accent-teal-700"
-                  />
-
-                  <span className="text-sm leading-relaxed text-slate-700">
-
-                    I confirm that I currently live in this
-                    apartment and that my lease information
-                    is accurate.
-
-                  </span>
-
-                </label>
-
-
-                {/* Submit renewal */}
-
-                <button
-                  type="submit"
-                  disabled={!confirmed || submitting}
-                  className="w-full rounded-xl bg-teal-700 px-4 py-3 text-sm font-medium text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:bg-slate-300"
-                >
-
-                  {submitting
-
-                    ? "Renewing residency..."
-
-                    : "Confirm and renew residency"}
-
-                </button>
-
-
-                {/* Privacy notice */}
-
-                <p className="text-xs leading-relaxed text-slate-500">
-
-                  Your lease information is private and
-                  will not be displayed to other residents.
-
-                </p>
-
-              </form>
+                </div>
 
             )}
 
-          </div>
 
-        )}
+            {/* Explain how the renewal will be processed */}
 
-      </div>
+            <div className="space-y-2 rounded-lg border border-teal-200 bg-teal-50 p-4 text-sm text-teal-800">
 
-    </main>
+                <h3 className="font-semibold">
 
-  );
+                    {isFutureLease
 
+                        ? "Schedule your upcoming lease"
+
+                        : "Renew your current residency"}
+
+                </h3>
+
+                <p>
+
+                    {isFutureLease
+
+                        ? "Your new lease will activate automatically on its start date. Your existing lease remains in effect until the transition."
+
+                        : "Your verification will be updated immediately after your renewal is submitted."}
+
+                </p>
+
+                {isFutureLease && (
+
+                    <p className="text-xs">
+
+                        Your upcoming lease must begin
+                        before or when your current
+                        verification expires, without a
+                        gap between leases.
+
+                    </p>
+
+                )}
+
+            </div>
+
+
+            {/* Confirm continued occupancy */}
+
+            <label className="flex items-start gap-3 rounded-lg border border-gray-200 p-4">
+
+                <input
+                    type="checkbox"
+                    checked={confirmed}
+                    disabled={saving}
+                    onChange={(event) => {
+
+                        setConfirmed(
+                            event.target.checked
+                        );
+
+                    }}
+                    className="mt-1 h-4 w-4 accent-teal-700"
+                />
+
+                <span className="text-sm text-gray-700">
+
+                    I confirm that I still live in this
+                    apartment and that the lease
+                    information provided is accurate.
+
+                </span>
+
+            </label>
+
+
+            {/* Display validation errors */}
+
+            {error && (
+
+                <p
+                    role="alert"
+                    className="rounded-lg bg-red-50 p-3 text-sm text-red-700"
+                >
+
+                    {error}
+
+                </p>
+
+            )}
+
+
+            {/* Submit the renewal */}
+
+            <button
+                type="submit"
+                disabled={saving || !confirmed}
+                className="w-full rounded-lg bg-teal-700 px-4 py-3 font-medium text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+
+                {saving
+
+                    ? "Saving..."
+
+                    : isFutureLease
+
+                        ? "Schedule upcoming lease"
+
+                        : "Renew residency"}
+
+            </button>
+
+
+            {/* Return without submitting */}
+
+            <Link
+                href="/profile"
+                className="block text-center text-sm font-medium text-gray-500 hover:text-gray-700"
+            >
+
+                Cancel
+
+            </Link>
+
+        </form>
+    );
 }
 
 
 
-
 // --------------------------------------------------
-// EXPORT THE RENEWAL PAGE
+// RENEWAL PAGE
 // --------------------------------------------------
-
-// Suspense allows Next.js to load URL search parameters.
 
 export default function RenewResidencyPage() {
 
-  return (
+    return (
+        <main className="flex min-h-screen justify-center bg-gray-50 px-4 py-10">
 
-    <Suspense
-      fallback={
+            <div className="w-full max-w-lg">
 
-        <div className="p-8 text-center text-sm text-slate-500">
+                <div className="space-y-2 pb-6">
 
-          Loading renewal page...
+                    <p className="text-sm font-semibold text-teal-700">
 
-        </div>
+                        Common Grounds
 
-      }
-    >
+                    </p>
 
-      <RenewResidencyForm />
+                    <h1 className="text-2xl font-bold text-gray-900">
 
-    </Suspense>
+                        Renew your residency
 
-  );
+                    </h1>
 
+                    <p className="text-sm text-gray-500">
+
+                        Confirm your lease information to
+                        maintain access to your community.
+
+                    </p>
+
+                </div>
+
+
+                <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+
+                    <Suspense
+                        fallback={
+                            <p className="text-sm text-gray-500">
+
+                                Loading...
+
+                            </p>
+                        }
+                    >
+
+                        <RenewalForm />
+
+                    </Suspense>
+
+                </div>
+
+            </div>
+
+        </main>
+    );
 }
-

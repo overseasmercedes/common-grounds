@@ -2,1153 +2,911 @@
 "use client";
 
 import { useEffect, useState } from "react";
-
 import Link from "next/link";
 
 import { createClient } from "@/lib/supabase/client";
 
 import {
-
-  getMyRenewableResidencies,
-
-  type RenewableResidency,
-
-  type LeaseType,
-
+    getMyRenewableResidencies,
+    getMyUpcomingLeases,
+    type RenewableResidency,
+    type UpcomingLease,
+    type LeaseType,
 } from "@/lib/community/membership";
 
 
 // --------------------------------------------------
-// DEFINE RESIDENCY REQUEST INFORMATION
+// RESIDENCY REQUEST TYPE
 // --------------------------------------------------
 
+// Information about a submitted residency request.
+
 type ResidencyRequest = {
-
-  id: string;
-  community_id: string;
-  unit_number: string;
-
-  status:
-    | "pending"
-    | "approved"
-    | "rejected"
-    | "cancelled";
-
-  created_at: string;
-  reviewed_at: string | null;
-
-  lease_type: LeaseType;
-  lease_start_date: string;
-  lease_end_date: string | null;
-
+    id: string;
+    community_id: string;
+    unit_number: string;
+    status: string;
+    created_at: string;
+    reviewed_at: string | null;
+    lease_type: LeaseType;
+    lease_start_date: string;
+    lease_end_date: string | null;
 };
 
 
 // --------------------------------------------------
-// FORMAT LEASE DATES
+// DATE FORMATTING
 // --------------------------------------------------
 
-function formatLeaseDate(value: string) {
+// Display dates in an easy-to-read format.
 
-  return new Date(
-    `${value}T00:00:00Z`
-  ).toLocaleDateString("en-US", {
+function formatLeaseDate(date: string | null) {
 
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-    timeZone: "UTC",
+    if (!date) return "Not applicable";
 
-  });
-
+    return new Date(
+        `${date}T00:00:00Z`
+    ).toLocaleDateString("en-US", {
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+        timeZone: "UTC",
+    });
 }
 
 
-// --------------------------------------------------
-// FORMAT VERIFICATION TIMESTAMPS
-// --------------------------------------------------
+// Format dates that include a time.
 
-function formatTimestamp(value: string) {
+function formatTimestamp(date: string | null) {
 
-  return new Date(value).toLocaleDateString(
+    if (!date) return "Not available";
 
-    "en-US",
-
-    {
-
-      month: "long",
-      day: "numeric",
-      year: "numeric",
-      timeZone: "UTC",
-
-    }
-
-  );
-
+    return new Date(date).toLocaleDateString("en-US", {
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+        timeZone: "UTC",
+    });
 }
 
 
-// --------------------------------------------------
-// FORMAT LEASE TYPES
-// --------------------------------------------------
+// Display readable lease types.
 
-function formatLeaseType(value: LeaseType) {
+function formatLeaseType(type: LeaseType) {
 
-  return value === "month_to_month"
-
-    ? "Month-to-month"
-
-    : "Fixed-term lease";
-
+    return type === "month_to_month"
+        ? "Month-to-month"
+        : "Fixed-term lease";
 }
 
 
-// --------------------------------------------------
-// CALCULATE REMAINING VERIFICATION TIME
-// --------------------------------------------------
+// Calculate the number of days until expiration.
 
 function getDaysRemaining(expiration: string) {
 
-  const remaining =
-    new Date(expiration).getTime() - Date.now();
+    const difference =
+        new Date(expiration).getTime() - Date.now();
 
-  return Math.max(
-
-    0,
-
-    Math.ceil(remaining / 86400000)
-
-  );
-
+    return Math.max(
+        0,
+        Math.ceil(difference / 86400000)
+    );
 }
 
 
 // --------------------------------------------------
-// CREATE A REUSABLE INFORMATION ROW
+// INFORMATION ROW
 // --------------------------------------------------
+
+// Display a label and its corresponding value.
 
 function InformationRow({
-
-  label,
-  value,
-
+    label,
+    value,
 }: {
-
-  label: string;
-  value: string;
-
+    label: string;
+    value: string;
 }) {
 
-  return (
+    return (
+        <div className="flex items-start justify-between gap-4 text-sm">
 
-    <div className="flex items-start justify-between gap-4 py-1.5 text-sm">
+            <span className="text-gray-500">
+                {label}
+            </span>
 
-      <span className="text-slate-500">
+            <span className="text-right font-medium text-gray-800">
+                {value}
+            </span>
 
-        {label}
-
-      </span>
-
-      <span className="text-right font-medium text-slate-800">
-
-        {value}
-
-      </span>
-
-    </div>
-
-  );
-
+        </div>
+    );
 }
 
 
 // --------------------------------------------------
-// DISPLAY PRIVATE LEASE INFORMATION
+// LEASE INFORMATION
 // --------------------------------------------------
+
+// Reusable display for current and upcoming leases.
 
 function LeaseInformation({
-
-  leaseType,
-  leaseStart,
-  leaseEnd,
-
+    leaseType,
+    startDate,
+    endDate,
 }: {
-
-  leaseType: LeaseType;
-  leaseStart: string;
-  leaseEnd: string | null;
-
+    leaseType: LeaseType;
+    startDate: string;
+    endDate: string | null;
 }) {
 
-  return (
-
-    <div className="border-t border-slate-200 pt-4">
-
-      <h4 className="mb-2 text-sm font-semibold text-slate-800">
-
-        Lease information
-
-      </h4>
-
-      <InformationRow
-
-        label="Lease type"
-
-        value={formatLeaseType(leaseType)}
-
-      />
-
-      <InformationRow
-
-        label="Lease start date"
-
-        value={formatLeaseDate(leaseStart)}
-
-      />
-
-      <InformationRow
-
-        label="Lease end date"
-
-        value={
-
-          leaseEnd
-
-            ? formatLeaseDate(leaseEnd)
-
-            : "No fixed end date"
-
-        }
-
-      />
-
-    </div>
-
-  );
-
-}
-
-
-// --------------------------------------------------
-// DISPLAY AN ACTIVE OR EXPIRED RESIDENCY
-// --------------------------------------------------
-
-function ResidencyCard({
-
-  residency,
-
-}: {
-
-  residency: RenewableResidency;
-
-}) {
-
-  // Determine the resident's current renewal status.
-
-  const expired = residency.is_expired;
-
-  const canRenew = residency.can_renew;
-
-  const daysRemaining = getDaysRemaining(
-
-    residency.verification_expires_at
-
-  );
-
-
-  // Create the renewal page link for this residency.
-
-  const renewalUrl =
-
-    `/renew-residency?residency=${encodeURIComponent(
-
-      residency.residency_id
-
-    )}`;
-
-
-  return (
-
-    <div className="space-y-4 rounded-xl border border-slate-200 p-4">
-
-
-      {/* Community name and residency status */}
-
-      <div className="flex items-start gap-3">
-
-        <div className={
-
-          expired
-
-            ? "rounded-xl bg-red-50 p-3 text-red-700"
-
-            : "rounded-xl bg-teal-50 p-3 text-teal-700"
-
-        }>
-
-          <svg
-
-            xmlns="http://www.w3.org/2000/svg"
-
-            width="24"
-
-            height="24"
-
-            viewBox="0 0 24 24"
-
-            fill="none"
-
-            stroke="currentColor"
-
-            strokeWidth="1.7"
-
-            strokeLinecap="round"
-
-            strokeLinejoin="round"
-
-            aria-hidden="true"
-
-          >
-
-            <rect
-
-              x="4"
-
-              y="3"
-
-              width="16"
-
-              height="18"
-
-              rx="2"
-
-            />
-
-            <path d="M9 21v-4h6v4" />
-
-            <path d="M9 7h.01M15 7h.01" />
-
-            <path d="M9 12h.01M15 12h.01" />
-
-          </svg>
-
-        </div>
-
-
-        <div className="min-w-0 flex-1">
-
-          <h3 className="font-semibold text-slate-900">
-
-            {residency.community_name}
-
-          </h3>
-
-          <p className="mt-1 text-sm text-slate-500">
-
-            Apartment {residency.unit_number}
-
-          </p>
-
-          <span className={
-
-            expired
-
-              ? "mt-2 inline-block rounded-full bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700"
-
-              : "mt-2 inline-block rounded-full bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-700"
-
-          }>
-
-            {expired
-
-              ? "Verification expired"
-
-              : "Verified resident"}
-
-          </span>
-
-        </div>
-
-      </div>
-
-
-      {/* Original verification date */}
-
-      <InformationRow
-
-        label="Verified since"
-
-        value={formatTimestamp(
-
-          residency.verified_at
-
-        )}
-
-      />
-
-
-      {/* Current lease information */}
-
-      <LeaseInformation
-
-        leaseType={residency.lease_type}
-
-        leaseStart={residency.lease_start_date}
-
-        leaseEnd={residency.lease_end_date}
-
-      />
-
-
-      {/* Renewal information */}
-
-      <div className="border-t border-slate-200 pt-4">
-
-        <h4 className="mb-2 text-sm font-semibold text-slate-800">
-
-          Residency verification
-
-        </h4>
-
-        <InformationRow
-
-          label="Last confirmed"
-
-          value={
-
-            residency.last_confirmed_at
-
-              ? formatTimestamp(
-
-                  residency.last_confirmed_at
-
-                )
-
-              : "Not yet recorded"
-
-          }
-
-        />
-
-        <InformationRow
-
-          label="Verification expiration"
-
-          value={formatTimestamp(
-
-            residency.verification_expires_at
-
-          )}
-
-        />
-
-        {!expired && (
-
-          <InformationRow
-
-            label="Time remaining"
-
-            value={
-
-              daysRemaining === 1
-
-                ? "1 day"
-
-                : `${daysRemaining} days`
-
-            }
-
-          />
-
-        )}
-
-      </div>
-
-
-      {/* Expired residency notice */}
-
-      {expired && (
-
-        <div className="rounded-xl bg-red-50 p-4">
-
-          <h4 className="text-sm font-semibold text-red-800">
-
-            Your verification has expired
-
-          </h4>
-
-          <p className="mt-2 text-sm leading-relaxed text-red-700">
-
-            Your community access is temporarily suspended.
-
-            Renew your residency to restore access.
-
-          </p>
-
-        </div>
-
-      )}
-
-
-      {/* Upcoming renewal notice */}
-
-      {!expired && canRenew && (
-
-        <div className="rounded-xl bg-amber-50 p-4">
-
-          <h4 className="text-sm font-semibold text-amber-900">
-
-            It is time to renew your residency
-
-          </h4>
-
-          <p className="mt-2 text-sm leading-relaxed text-amber-800">
-
-            Confirm your continued occupancy and update
-
-            your lease information before your
-
-            verification expires.
-
-          </p>
-
-        </div>
-
-      )}
-
-
-      {/* Renewal button */}
-
-      {canRenew ? (
-
-        <Link
-
-          href={renewalUrl}
-
-          className="block w-full rounded-xl bg-teal-700 px-4 py-3 text-center text-sm font-medium text-white hover:bg-teal-800"
-
-        >
-
-          {expired
-
-            ? "Renew and restore access"
-
-            : "Renew residency"}
-
-        </Link>
-
-      ) : (
-
+    return (
         <div className="space-y-2">
 
-          <button
+            <InformationRow
+                label="Lease type"
+                value={formatLeaseType(leaseType)}
+            />
 
-            type="button"
+            <InformationRow
+                label="Lease start date"
+                value={formatLeaseDate(startDate)}
+            />
 
-            disabled
-
-            className="w-full cursor-not-allowed rounded-xl bg-slate-100 px-4 py-3 text-sm font-medium text-slate-400"
-
-          >
-
-            Renewal not yet available
-
-          </button>
-
-          <p className="text-center text-xs text-slate-500">
-
-            Renewal opens on{" "}
-
-            {formatTimestamp(
-
-              residency.renewal_opens_at
-
-            )}.
-
-          </p>
+            <InformationRow
+                label="Lease end date"
+                value={
+                    leaseType === "month_to_month"
+                        ? "No fixed end date"
+                        : formatLeaseDate(endDate)
+                }
+            />
 
         </div>
-
-      )}
-
-
-      {/* Privacy notice */}
-
-      <p className="text-xs leading-relaxed text-slate-500">
-
-        Your apartment number and lease information
-
-        are private and are not displayed to other residents.
-
-      </p>
-
-    </div>
-
-  );
-
+    );
 }
 
 
 // --------------------------------------------------
-// DISPLAY A RESIDENCY REQUEST
+// UPCOMING LEASE CARD
 // --------------------------------------------------
 
-function RequestCard({
+// Display a lease that has already been scheduled.
 
-  request,
-  communityName,
-
+function UpcomingLeaseCard({
+    lease,
 }: {
-
-  request: ResidencyRequest;
-  communityName: string;
-
+    lease: UpcomingLease;
 }) {
 
-  const statusLabels = {
+    // Check whether the scheduled start date has arrived.
 
-    pending: "Pending verification",
+    const today = new Date()
+        .toISOString()
+        .slice(0, 10);
 
-    approved: "Request approved",
+    const hasStarted =
+        lease.lease_start_date <= today;
 
-    rejected: "Request rejected",
 
-    cancelled: "Request cancelled",
+    return (
+        <div className="space-y-3 rounded-lg border border-teal-200 bg-teal-50 p-4">
 
-  };
+            <h4 className="font-semibold text-teal-800">
 
+                {hasStarted
+                    ? "Scheduled lease awaiting processing"
+                    : "Upcoming lease scheduled"}
 
-  return (
+            </h4>
 
-    <div className="space-y-4 rounded-xl border border-slate-200 p-4">
 
-      <div>
+            <LeaseInformation
+                leaseType={lease.lease_type}
+                startDate={lease.lease_start_date}
+                endDate={lease.lease_end_date}
+            />
 
-        <h3 className="font-semibold text-slate-900">
 
-          {communityName}
+            <InformationRow
+                label="Confirmed on"
+                value={formatTimestamp(lease.confirmed_at)}
+            />
 
-        </h3>
 
-        <p className="mt-1 text-sm text-slate-500">
+            <p className="border-t border-teal-200 pt-3 text-sm text-teal-800">
 
-          Apartment {request.unit_number}
+                {hasStarted
+                    ? "Your scheduled lease has reached its start date and is awaiting automatic processing."
+                    : "Your new lease is scheduled to activate automatically on its start date."}
 
-        </p>
+            </p>
 
-        <span className="mt-2 inline-block rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
-
-          {statusLabels[request.status]}
-
-        </span>
-
-      </div>
-
-
-      <InformationRow
-
-        label="Request submitted"
-
-        value={formatTimestamp(request.created_at)}
-
-      />
-
-
-      <LeaseInformation
-
-        leaseType={request.lease_type}
-
-        leaseStart={request.lease_start_date}
-
-        leaseEnd={request.lease_end_date}
-
-      />
-
-
-      {/* Explain the current request status */}
-
-      {request.status === "pending" && (
-
-        <p className="rounded-xl bg-amber-50 p-3 text-sm leading-relaxed text-amber-800">
-
-          Your residency request is awaiting review.
-
-          Community access will become available once
-
-          your residency is approved.
-
-        </p>
-
-      )}
-
-
-      {request.status === "approved" && (
-
-        <p className="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">
-
-          Your previous request was approved, but you
-
-          do not currently have an active or renewable
-
-          residency associated with this community.
-
-        </p>
-
-      )}
-
-
-      {request.status === "rejected" && (
-
-        <p className="text-sm text-slate-600">
-
-          Your previous residency request was not approved.
-
-        </p>
-
-      )}
-
-
-      {request.status === "cancelled" && (
-
-        <p className="text-sm text-slate-600">
-
-          Your previous residency request was cancelled.
-
-        </p>
-
-      )}
-
-
-      {/* Allow a new request when none is pending */}
-
-      {request.status !== "pending" && (
-
-        <Link
-
-          href="/find-community"
-
-          className="block rounded-xl bg-teal-700 px-4 py-3 text-center text-sm font-medium text-white hover:bg-teal-800"
-
-        >
-
-          Find my community
-
-        </Link>
-
-      )}
-
-
-      <p className="text-xs leading-relaxed text-slate-500">
-
-        Your apartment number and lease information
-
-        are private.
-
-      </p>
-
-    </div>
-
-  );
-
+        </div>
+    );
 }
 
 
 // --------------------------------------------------
-// CREATE THE MAIN RESIDENCY STATUS COMPONENT
+// VERIFIED RESIDENCY CARD
+// --------------------------------------------------
+
+// Display the resident's community and lease status.
+
+function ResidencyCard({
+    residency,
+    upcomingLease,
+}: {
+    residency: RenewableResidency;
+    upcomingLease?: UpcomingLease;
+}) {
+
+    const daysRemaining = getDaysRemaining(
+        residency.verification_expires_at
+    );
+
+
+    return (
+        <div className="space-y-4 rounded-xl border border-gray-200 p-4">
+
+            {/* Community information */}
+
+            <div>
+
+                <h3 className="font-semibold text-gray-900">
+                    {residency.community_name}
+                </h3>
+
+                <p className="text-sm text-gray-500">
+                    Apartment {residency.unit_number}
+                </p>
+
+
+                {/* Verification status */}
+
+                <span
+                    className={`mt-2 inline-block rounded-full px-3 py-1 text-xs font-medium ${
+                        residency.is_expired
+                            ? "bg-red-100 text-red-700"
+                            : "bg-teal-100 text-teal-800"
+                    }`}
+                >
+
+                    {residency.is_expired
+                        ? "Verification expired"
+                        : "Verified resident"}
+
+                </span>
+
+            </div>
+
+
+            {/* Original verification date */}
+
+            <InformationRow
+                label="Verified since"
+                value={formatTimestamp(residency.verified_at)}
+            />
+
+
+            {/* Current lease information */}
+
+            <div className="space-y-3 border-t border-gray-200 pt-4">
+
+                <h4 className="text-sm font-semibold text-gray-900">
+                    Current lease
+                </h4>
+
+                <LeaseInformation
+                    leaseType={residency.lease_type}
+                    startDate={residency.lease_start_date}
+                    endDate={residency.lease_end_date}
+                />
+
+            </div>
+
+
+            {/* Verification expiration information */}
+
+            <div className="space-y-2 border-t border-gray-200 pt-4">
+
+                <InformationRow
+                    label="Last confirmed"
+                    value={formatTimestamp(
+                        residency.last_confirmed_at
+                    )}
+                />
+
+                <InformationRow
+                    label="Verification expires"
+                    value={formatTimestamp(
+                        residency.verification_expires_at
+                    )}
+                />
+
+                {!residency.is_expired && (
+
+                    <InformationRow
+                        label="Days remaining"
+                        value={`${daysRemaining} days`}
+                    />
+
+                )}
+
+            </div>
+
+
+            {/* Display a scheduled lease if one exists */}
+
+            {upcomingLease && (
+
+                <UpcomingLeaseCard
+                    lease={upcomingLease}
+                />
+
+            )}
+
+
+            {/* Expired verification notice */}
+
+            {residency.is_expired && (
+
+                <div className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
+
+                    {upcomingLease
+                        ? "Your verification has expired and your scheduled renewal has not restored access. Contact support if this continues."
+                        : "Your residency verification has expired. Renew your residency to restore community access."}
+
+                </div>
+
+            )}
+
+
+            {/* Renewal available notice */}
+
+            {!residency.is_expired &&
+                residency.can_renew &&
+                !upcomingLease && (
+
+                <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
+
+                    Your renewal window is open.
+                    You can confirm your lease information now.
+
+                </div>
+
+            )}
+
+
+            {/* Renewal button */}
+
+            {upcomingLease ? (
+
+                <button
+                    disabled
+                    className="w-full cursor-not-allowed rounded-lg bg-gray-100 px-4 py-2.5 text-sm font-medium text-gray-500"
+                >
+
+                    Renewal already scheduled
+
+                </button>
+
+            ) : residency.can_renew ? (
+
+                <Link
+                    href={`/renew-residency?residency=${encodeURIComponent(
+                        residency.residency_id
+                    )}`}
+                    className="block w-full rounded-lg bg-teal-700 px-4 py-2.5 text-center text-sm font-medium text-white hover:bg-teal-800"
+                >
+
+                    Renew residency
+
+                </Link>
+
+            ) : (
+
+                <div className="space-y-2">
+
+                    <button
+                        disabled
+                        className="w-full cursor-not-allowed rounded-lg bg-gray-100 px-4 py-2.5 text-sm font-medium text-gray-500"
+                    >
+
+                        Renew residency
+
+                    </button>
+
+                    <p className="text-center text-xs text-gray-500">
+
+                        Renewal opens{" "}
+
+                        {formatTimestamp(
+                            residency.renewal_opens_at
+                        )}
+
+                    </p>
+
+                </div>
+
+            )}
+
+
+            {/* Privacy notice */}
+
+            <p className="text-xs text-gray-500">
+
+                Your apartment number and lease information
+                are private.
+
+            </p>
+
+        </div>
+    );
+}
+
+
+// --------------------------------------------------
+// RESIDENCY REQUEST CARD
+// --------------------------------------------------
+
+// Display the status of a submitted residency request.
+
+function RequestCard({
+    request,
+    communityName,
+}: {
+    request: ResidencyRequest;
+    communityName: string;
+}) {
+
+    const statusStyles: Record<string, string> = {
+
+        pending: "bg-amber-100 text-amber-800",
+
+        approved: "bg-teal-100 text-teal-800",
+
+        rejected: "bg-red-100 text-red-700",
+
+        cancelled: "bg-gray-100 text-gray-600",
+
+    };
+
+
+    const statusMessages: Record<string, string> = {
+
+        pending:
+            "Your residency request is awaiting verification. Community access will become available once your request is approved.",
+
+        approved:
+            "Your request was approved, but no current renewable residency is available.",
+
+        rejected:
+            "Your residency request was not approved.",
+
+        cancelled:
+            "Your residency request was cancelled.",
+
+    };
+
+
+    return (
+        <div className="space-y-4 rounded-xl border border-gray-200 p-4">
+
+            <div>
+
+                <h3 className="font-semibold text-gray-900">
+                    {communityName}
+                </h3>
+
+                <p className="text-sm text-gray-500">
+                    Apartment {request.unit_number}
+                </p>
+
+                <span
+                    className={`mt-2 inline-block rounded-full px-3 py-1 text-xs font-medium capitalize ${
+                        statusStyles[request.status] ??
+                        "bg-gray-100 text-gray-600"
+                    }`}
+                >
+
+                    {request.status === "pending"
+                        ? "Pending verification"
+                        : request.status}
+
+                </span>
+
+            </div>
+
+
+            <InformationRow
+                label="Request submitted"
+                value={formatTimestamp(request.created_at)}
+            />
+
+
+            {request.reviewed_at && (
+
+                <InformationRow
+                    label="Reviewed on"
+                    value={formatTimestamp(request.reviewed_at)}
+                />
+
+            )}
+
+
+            <div className="border-t border-gray-200 pt-4">
+
+                <LeaseInformation
+                    leaseType={request.lease_type}
+                    startDate={request.lease_start_date}
+                    endDate={request.lease_end_date}
+                />
+
+            </div>
+
+
+            <p className="rounded-lg bg-gray-50 p-3 text-sm text-gray-600">
+
+                {statusMessages[request.status] ??
+                    "Residency request submitted."}
+
+            </p>
+
+
+            {request.status !== "pending" && (
+
+                <Link
+                    href="/find-community"
+                    className="block rounded-lg bg-teal-700 px-4 py-2.5 text-center text-sm font-medium text-white hover:bg-teal-800"
+                >
+
+                    Find a community
+
+                </Link>
+
+            )}
+
+        </div>
+    );
+}
+
+
+// --------------------------------------------------
+// MAIN RESIDENCY STATUS COMPONENT
 // --------------------------------------------------
 
 export default function ResidencyStatus() {
 
-  const [residencies, setResidencies] =
+    // Store residency and upcoming lease information.
 
-    useState<RenewableResidency[]>([]);
+    const [residencies, setResidencies] =
+        useState<RenewableResidency[]>([]);
 
+    const [upcomingLeases, setUpcomingLeases] =
+        useState<UpcomingLease[]>([]);
 
-  const [request, setRequest] =
+    const [request, setRequest] =
+        useState<ResidencyRequest | null>(null);
 
-    useState<ResidencyRequest | null>(null);
+    const [requestCommunityName, setRequestCommunityName] =
+        useState("");
 
+    const [loading, setLoading] =
+        useState(true);
 
-  const [communityName, setCommunityName] =
-
-    useState("Your community");
-
-
-  const [loading, setLoading] =
-
-    useState(true);
-
-
-  const [error, setError] =
-
-    useState("");
+    const [error, setError] =
+        useState("");
 
 
 
-  // --------------------------------------------------
-  // LOAD THE USER'S RESIDENCY INFORMATION
-  // --------------------------------------------------
+    // --------------------------------------------------
+    // LOAD RESIDENCY INFORMATION
+    // --------------------------------------------------
 
-  useEffect(() => {
+    useEffect(() => {
 
-    let cancelled = false;
-
-
-    async function loadResidency() {
-
-      setLoading(true);
-
-      setError("");
+        let cancelled = false;
 
 
-      try {
+        async function loadResidencyInformation() {
 
-        const supabase = createClient();
-
-
-        // Identify the signed-in user.
-
-        const {
-
-          data: { user },
-
-          error: userError,
-
-        } = await supabase.auth.getUser();
+            const supabase = createClient();
 
 
-        if (userError || !user) {
+            try {
 
-          throw new Error(
+                // Identify the signed-in resident.
 
-            "Unable to identify your account."
+                const {
+                    data: { user },
+                    error: userError,
+                } = await supabase.auth.getUser();
 
-          );
+
+                if (userError || !user) {
+
+                    throw new Error(
+                        "Unable to identify your account."
+                    );
+
+                }
+
+
+                // Load current residencies and scheduled
+                // leases at the same time.
+
+                const [
+                    residencyData,
+                    upcomingLeaseData,
+                ] = await Promise.all([
+
+                    getMyRenewableResidencies(),
+
+                    getMyUpcomingLeases(),
+
+                ]);
+
+
+                // Retrieve the latest residency request.
+
+                const {
+                    data: requestData,
+                    error: requestError,
+                } = await supabase
+
+                    .from("residency_requests")
+
+                    .select(`
+                        id,
+                        community_id,
+                        unit_number,
+                        status,
+                        created_at,
+                        reviewed_at,
+                        lease_type,
+                        lease_start_date,
+                        lease_end_date
+                    `)
+
+                    .eq("user_id", user.id)
+
+                    .order("created_at", {
+                        ascending: false,
+                    })
+
+                    .limit(1)
+
+                    .maybeSingle();
+
+
+                if (requestError) {
+
+                    throw new Error(
+                        "Unable to retrieve your residency request."
+                    );
+
+                }
+
+
+                // Display pending requests, or request
+                // history when no residency exists.
+
+                const showRequest =
+                    requestData &&
+                    (
+                        requestData.status === "pending" ||
+                        residencyData.length === 0
+                    );
+
+
+                let communityName = "";
+
+
+                if (showRequest && requestData) {
+
+                    const {
+                        data: communityData,
+                        error: communityError,
+                    } = await supabase
+
+                        .from("communities")
+
+                        .select("name")
+
+                        .eq(
+                            "id",
+                            requestData.community_id
+                        )
+
+                        .maybeSingle();
+
+
+                    if (communityError) {
+
+                        throw new Error(
+                            "Unable to retrieve community information."
+                        );
+
+                    }
+
+
+                    communityName =
+                        communityData?.name ??
+                        "Community";
+
+                }
+
+
+                // Update the interface.
+
+                if (!cancelled) {
+
+                    setResidencies(residencyData);
+
+                    setUpcomingLeases(upcomingLeaseData);
+
+                    setRequest(
+                        showRequest
+                            ? requestData as ResidencyRequest
+                            : null
+                    );
+
+                    setRequestCommunityName(
+                        communityName
+                    );
+
+                }
+
+            } catch (err) {
+
+                if (!cancelled) {
+
+                    setError(
+                        err instanceof Error
+                            ? err.message
+                            : "Unable to load residency information."
+                    );
+
+                }
+
+            } finally {
+
+                if (!cancelled) {
+
+                    setLoading(false);
+
+                }
+
+            }
 
         }
 
 
-        // Retrieve active and expired renewable residencies.
+        loadResidencyInformation();
 
-        const renewableResidencies =
 
-          await getMyRenewableResidencies();
+        return () => {
 
+            cancelled = true;
 
-        if (cancelled) return;
+        };
 
+    }, []);
 
-        setResidencies(renewableResidencies);
 
 
-        // Retrieve the most recent residency request.
 
-        const {
+    // --------------------------------------------------
+    // LOADING AND ERROR STATES
+    // --------------------------------------------------
 
-          data: requestData,
+    if (loading) {
 
-          error: requestError,
+        return (
+            <p className="text-sm text-gray-500">
 
-        } = await supabase
+                Loading residency information...
 
-          .from("residency_requests")
-
-          .select(`
-
-            id,
-
-            community_id,
-
-            unit_number,
-
-            status,
-
-            created_at,
-
-            reviewed_at,
-
-            lease_type,
-
-            lease_start_date,
-
-            lease_end_date
-
-          `)
-
-          .eq("user_id", user.id)
-
-          .order("created_at", {
-
-            ascending: false,
-
-          })
-
-          .limit(1)
-
-          .maybeSingle();
-
-
-        if (requestError) {
-
-          throw new Error(
-
-            "Unable to retrieve your residency request."
-
-          );
-
-        }
-
-
-        if (cancelled) return;
-
-
-        // Show pending requests even if the user
-        // already has another renewable residency.
-
-        // Otherwise, show request history only when
-        // there are no renewable residencies.
-
-        if (
-
-          requestData &&
-
-          (
-
-            renewableResidencies.length === 0 ||
-
-            requestData.status === "pending"
-
-          )
-
-        ) {
-
-          setRequest(
-
-            requestData as ResidencyRequest
-
-          );
-
-
-          // Retrieve the requested community's name.
-
-          const {
-
-            data: community,
-
-            error: communityError,
-
-          } = await supabase
-
-            .from("communities")
-
-            .select("name")
-
-            .eq("id", requestData.community_id)
-
-            .maybeSingle();
-
-
-          if (communityError) {
-
-            throw new Error(
-
-              "Unable to retrieve community information."
-
-            );
-
-          }
-
-
-          if (!cancelled) {
-
-            setCommunityName(
-
-              community?.name ?? "Your community"
-
-            );
-
-          }
-
-        } else {
-
-          setRequest(null);
-
-        }
-
-
-      } catch (err) {
-
-        if (!cancelled) {
-
-          setError(
-
-            err instanceof Error
-
-              ? err.message
-
-              : "Unable to load residency information."
-
-          );
-
-        }
-
-      } finally {
-
-        if (!cancelled) {
-
-          setLoading(false);
-
-        }
-
-      }
+            </p>
+        );
 
     }
 
 
-    loadResidency();
+    if (error) {
+
+        return (
+            <div className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
+
+                {error}
+
+            </div>
+        );
+
+    }
 
 
-    // Prevent updates after leaving the page.
-
-    return () => {
-
-      cancelled = true;
-
-    };
-
-  }, []);
 
 
-
-
-  // --------------------------------------------------
-  // DISPLAY THE LOADING STATE
-  // --------------------------------------------------
-
-  if (loading) {
+    // --------------------------------------------------
+    // DISPLAY RESIDENCY INFORMATION
+    // --------------------------------------------------
 
     return (
+        <div className="space-y-4">
 
-      <p className="text-sm text-slate-500">
+            {/* Display each eligible residency. */}
 
-        Loading your community information...
+            {residencies.map((residency) => (
 
-      </p>
+                <ResidencyCard
 
+                    key={residency.residency_id}
+
+                    residency={residency}
+
+                    upcomingLease={upcomingLeases.find(
+
+                        (lease) =>
+
+                            lease.residency_id ===
+                            residency.residency_id
+
+                    )}
+
+                />
+
+            ))}
+
+
+            {/* Display a residency request if applicable. */}
+
+            {request && (
+
+                <RequestCard
+
+                    request={request}
+
+                    communityName={requestCommunityName}
+
+                />
+
+            )}
+
+
+            {/* Display an empty state for new residents. */}
+
+            {residencies.length === 0 && !request && (
+
+                <div className="space-y-3 rounded-xl border border-gray-200 p-4">
+
+                    <h3 className="font-semibold text-gray-900">
+
+                        Find your community
+
+                    </h3>
+
+                    <p className="text-sm text-gray-500">
+
+                        Join your apartment community to
+                        connect with your neighbors.
+
+                    </p>
+
+                    <Link
+                        href="/find-community"
+                        className="block rounded-lg bg-teal-700 px-4 py-2.5 text-center text-sm font-medium text-white hover:bg-teal-800"
+                    >
+
+                        Find a community
+
+                    </Link>
+
+                </div>
+
+            )}
+
+        </div>
     );
-
-  }
-
-
-
-
-  // --------------------------------------------------
-  // DISPLAY ERRORS
-  // --------------------------------------------------
-
-  if (error) {
-
-    return (
-
-      <div
-
-        role="alert"
-
-        className="rounded-xl bg-red-50 p-4 text-sm text-red-700"
-
-      >
-
-        {error}
-
-      </div>
-
-    );
-
-  }
-
-
-
-
-  // --------------------------------------------------
-  // DISPLAY EXISTING RESIDENCIES AND REQUESTS
-  // --------------------------------------------------
-
-  if (residencies.length > 0 || request) {
-
-    return (
-
-      <div className="space-y-4">
-
-        {residencies.map((residency) => (
-
-          <ResidencyCard
-
-            key={residency.residency_id}
-
-            residency={residency}
-
-          />
-
-        ))}
-
-
-        {request && (
-
-          <RequestCard
-
-            request={request}
-
-            communityName={communityName}
-
-          />
-
-        )}
-
-      </div>
-
-    );
-
-  }
-
-
-
-
-  // --------------------------------------------------
-  // DISPLAY THE NEW RESIDENT STATE
-  // --------------------------------------------------
-
-  return (
-
-    <div className="space-y-4 rounded-xl border border-slate-200 p-4">
-
-      <h3 className="font-semibold text-slate-900">
-
-        You haven't joined a community yet
-
-      </h3>
-
-      <p className="text-sm leading-relaxed text-slate-500">
-
-        Find your apartment community and submit a
-
-        residency request to get started.
-
-      </p>
-
-      <Link
-
-        href="/find-community"
-
-        className="block rounded-xl bg-teal-700 px-4 py-3 text-center text-sm font-medium text-white hover:bg-teal-800"
-
-      >
-
-        Find my community
-
-      </Link>
-
-    </div>
-
-  );
-
 }
