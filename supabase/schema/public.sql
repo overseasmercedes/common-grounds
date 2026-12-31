@@ -1137,6 +1137,435 @@ $$;
 ALTER FUNCTION "public"."calculate_residency_expiration"("p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirmed_at" timestamp with time zone) OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Hide the comment without deleting its replies.
+
+    update public.post_comments
+
+    set deleted_at = now()
+
+    where id = p_comment_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    -- Prevent residents from deleting
+    -- someone else's comment.
+
+    if not found then
+
+        raise exception 'Comment is unavailable.';
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."delete_my_post"("p_post_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Hide the post without permanently erasing it.
+
+    update public.posts
+
+    set
+
+        deleted_at = now(),
+
+        deletion_reason = 'author_deleted'
+
+    where id = p_post_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    -- Prevent residents from deleting someone else's post.
+
+    if not found then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."delete_my_post"("p_post_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Require valid comment content.
+
+    if p_body is null
+        or char_length(trim(p_body)) not between 1 and 2000
+    then
+
+        raise exception 'Enter a comment between 1 and 2000 characters.';
+
+    end if;
+
+
+    -- Update the comment only if the resident owns it
+    -- and still has access to the community post.
+
+    update public.post_comments c
+
+    set body = trim(p_body)
+
+    from public.posts p
+
+    where c.id = p_comment_id
+
+    and c.author_id = auth.uid()
+
+    and c.deleted_at is null
+
+    and p.id = c.post_id
+
+    and p.deleted_at is null
+
+    and public.has_community_access(p.community_id);
+
+
+    -- Prevent unauthorized editing.
+
+    if not found then
+
+        raise exception 'Comment is unavailable.';
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_community_id uuid;
+
+    v_body text;
+
+begin
+
+    -- Find the resident's active post.
+
+    select community_id
+
+    into v_community_id
+
+    from public.posts
+
+    where id = p_post_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null
+
+    for update;
+
+
+    -- Confirm ownership and community access.
+
+    if not found then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+    if not public.has_community_access(v_community_id)
+    then
+
+        raise exception 'You cannot access this post.';
+
+    end if;
+
+
+    -- Convert empty text into null.
+
+    v_body := nullif(trim(p_body), '');
+
+
+    -- Prevent the resident from creating an empty post.
+
+    if v_body is null
+
+        and not exists (
+
+            select 1
+
+            from public.post_images
+
+            where post_id = p_post_id
+
+        )
+
+    then
+
+        raise exception 'A post must contain text or a photo.';
+
+    end if;
+
+
+    -- Save the updated post content.
+
+    update public.posts
+
+    set
+
+        category = p_category,
+
+        title = nullif(trim(p_title), ''),
+
+        body = v_body
+
+    where id = p_post_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_community_feed"("p_community_id" "uuid", "p_limit" integer DEFAULT 20, "p_offset" integer DEFAULT 0) RETURNS TABLE("post_id" "uuid", "author_id" "uuid", "author_name" "text", "author_avatar_url" "text", "category" "text", "title" "text", "body" "text", "created_at" timestamp with time zone, "updated_at" timestamp with time zone, "is_own_post" boolean, "like_count" bigint, "dislike_count" bigint, "comment_count" bigint, "my_reaction" "text", "my_removal_vote" boolean, "images" "jsonb")
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Confirm verified community access.
+
+    if auth.uid() is null
+
+        or not public.has_community_access(p_community_id)
+
+    then
+
+        raise exception 'You cannot access this community.';
+
+    end if;
+
+
+    -- Retrieve community posts and related information.
+
+    return query
+
+    select
+
+        p.id,
+
+        p.author_id,
+
+        -- Display the resident's chosen public name.
+
+        coalesce(
+
+            nullif(trim(pr.display_name), ''),
+
+            pr.first_name || ' ' ||
+                left(pr.last_name, 1) || '.'
+
+        ),
+
+        pr.avatar_url,
+
+        p.category,
+
+        p.title,
+
+        p.body,
+
+        p.created_at,
+
+        p.updated_at,
+
+        -- Identify posts belonging to the signed-in resident.
+
+        p.author_id = auth.uid(),
+
+
+        -- Count likes.
+
+        (
+
+            select count(*)
+
+            from public.post_reactions r
+
+            where r.post_id = p.id
+
+            and r.reaction_type = 'like'
+
+        ),
+
+
+        -- Count dislikes.
+
+        (
+
+            select count(*)
+
+            from public.post_reactions r
+
+            where r.post_id = p.id
+
+            and r.reaction_type = 'dislike'
+
+        ),
+
+
+        -- Count active comments and replies.
+
+        (
+
+            select count(*)
+
+            from public.post_comments c
+
+            where c.post_id = p.id
+
+            and c.deleted_at is null
+
+        ),
+
+
+        -- Retrieve the signed-in resident's reaction.
+
+        (
+
+            select r.reaction_type
+
+            from public.post_reactions r
+
+            where r.post_id = p.id
+
+            and r.user_id = auth.uid()
+
+        ),
+
+
+        -- Check whether the resident voted for removal.
+        -- Do not reveal other residents' votes.
+
+        exists (
+
+            select 1
+
+            from public.post_removal_votes v
+
+            where v.post_id = p.id
+
+            and v.user_id = auth.uid()
+
+        ),
+
+
+        -- Retrieve attached photos in display order.
+
+        coalesce(
+
+            (
+
+                select jsonb_agg(
+
+                    jsonb_build_object(
+
+                        'id', i.id,
+
+                        'storage_path', i.storage_path,
+
+                        'display_order', i.display_order,
+
+                        'alt_text', i.alt_text
+
+                    )
+
+                    order by i.display_order
+
+                )
+
+                from public.post_images i
+
+                where i.post_id = p.id
+
+            ),
+
+            '[]'::jsonb
+
+        )
+
+
+    from public.posts p
+
+    join public.profiles pr
+
+        on pr.id = p.author_id
+
+
+    -- Only retrieve active posts in this community.
+
+    where p.community_id = p_community_id
+
+    and p.deleted_at is null
+
+
+    -- Display the newest posts first.
+
+    order by p.created_at desc, p.id desc
+
+
+    -- Load a limited number of posts at a time.
+
+    limit least(greatest(coalesce(p_limit, 20), 1), 50)
+
+    offset greatest(coalesce(p_offset, 0), 0);
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_community_feed"("p_community_id" "uuid", "p_limit" integer, "p_offset" integer) OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."get_effective_residency_expiration"("p_residency_id" "uuid") RETURNS timestamp with time zone
     LANGUAGE "plpgsql" STABLE
     SET "search_path" TO ''
@@ -1914,6 +2343,151 @@ $$;
 ALTER FUNCTION "public"."get_my_upcoming_leases"() OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."get_post_comments"("p_post_id" "uuid") RETURNS TABLE("comment_id" "uuid", "parent_comment_id" "uuid", "author_id" "uuid", "author_name" "text", "author_avatar_url" "text", "body" "text", "created_at" timestamp with time zone, "updated_at" timestamp with time zone, "is_own_comment" boolean, "is_deleted" boolean)
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_community_id uuid;
+
+begin
+
+    -- Find the active post.
+
+    select p.community_id
+
+    into v_community_id
+
+    from public.posts p
+
+    where p.id = p_post_id
+
+    and p.deleted_at is null;
+
+
+    -- Confirm the resident can access this post.
+
+    if not found
+
+        or auth.uid() is null
+
+        or not public.has_community_access(v_community_id)
+
+    then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+
+    -- Retrieve comments and their public author information.
+
+    return query
+
+    select
+
+        c.id,
+
+        c.parent_comment_id,
+
+
+        -- Hide the identity of deleted comment authors.
+
+        case
+
+            when c.deleted_at is not null then null
+
+            else c.author_id
+
+        end,
+
+
+        -- Display the resident's chosen public name.
+
+        case
+
+            when c.deleted_at is not null then null
+
+            else coalesce(
+
+                nullif(trim(pr.display_name), ''),
+
+                pr.first_name || ' ' ||
+                    left(pr.last_name, 1) || '.'
+
+            )
+
+        end,
+
+
+        -- Hide the profile photo of deleted comment authors.
+
+        case
+
+            when c.deleted_at is not null then null
+
+            else pr.avatar_url
+
+        end,
+
+
+        -- Replace deleted content with a placeholder.
+
+        case
+
+            when c.deleted_at is not null
+                then '[Comment deleted]'
+
+            else c.body
+
+        end,
+
+
+        c.created_at,
+
+        c.updated_at,
+
+
+        -- Identify comments belonging to the current resident.
+
+        (
+            c.author_id = auth.uid()
+
+            and c.deleted_at is null
+        ),
+
+
+        -- Identify deleted comments.
+
+        c.deleted_at is not null
+
+
+    from public.post_comments c
+
+    join public.profiles pr
+
+        on pr.id = c.author_id
+
+
+    -- Only retrieve comments belonging to this post.
+
+    where c.post_id = p_post_id
+
+
+    -- Preserve the chronological conversation order.
+
+    order by c.created_at asc, c.id asc;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_post_comments"("p_post_id" "uuid") OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."has_community_access"("p_community_id" "uuid") RETURNS boolean
     LANGUAGE "sql" STABLE SECURITY DEFINER
     SET "search_path" TO ''
@@ -2232,6 +2806,185 @@ $$;
 
 
 ALTER FUNCTION "public"."process_upcoming_leases"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."publish_post"("p_community_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text", "p_image_paths" "text"[] DEFAULT ARRAY[]::"text"[]) RETURNS "uuid"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_user_id uuid;
+
+    v_post_id uuid;
+
+    v_image_path text;
+
+    v_image_order integer := 0;
+
+    v_body text;
+
+    v_title text;
+
+begin
+
+    -- Identify the signed-in resident.
+
+    v_user_id := auth.uid();
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Confirm verified access to the selected community.
+
+    if not public.has_community_access(p_community_id)
+    then
+
+        raise exception 'You cannot post in this community.';
+
+    end if;
+
+
+    -- Remove unnecessary spaces.
+    -- Treat empty text fields as null.
+
+    v_body := nullif(trim(p_body), '');
+
+    v_title := nullif(trim(p_title), '');
+
+
+    -- Require text or at least one photo.
+
+    if v_body is null
+
+        and coalesce(cardinality(p_image_paths), 0) = 0
+
+    then
+
+        raise exception 'Add some text or a photo.';
+
+    end if;
+
+
+    -- Limit each post to five photos.
+
+    if coalesce(cardinality(p_image_paths), 0) > 5 then
+
+        raise exception 'You can attach up to five photos.';
+
+    end if;
+
+
+    -- Create the community post.
+
+    insert into public.posts (
+
+        community_id,
+
+        author_id,
+
+        category,
+
+        title,
+
+        body
+
+    )
+
+    values (
+
+        p_community_id,
+
+        v_user_id,
+
+        p_category,
+
+        v_title,
+
+        v_body
+
+    )
+
+    returning id into v_post_id;
+
+
+    -- Process each attached photo.
+
+    foreach v_image_path in array
+        coalesce(p_image_paths, array[]::text[])
+
+    loop
+
+        -- Confirm the photo belongs to this resident
+        -- and exists in the correct storage bucket.
+
+        if v_image_path is null or not exists (
+
+            select 1
+
+            from storage.objects o
+
+            where o.bucket_id = 'post-images'
+
+            and o.name = v_image_path
+
+            and (storage.foldername(o.name))[1]
+                = v_user_id::text
+
+            and o.owner_id = v_user_id::text
+
+        ) then
+
+            raise exception 'An attached photo is unavailable.';
+
+        end if;
+
+
+        -- Assign the photo's display position.
+
+        v_image_order := v_image_order + 1;
+
+
+        -- Attach the photo to the new post.
+
+        insert into public.post_images (
+
+            post_id,
+
+            storage_path,
+
+            display_order
+
+        )
+
+        values (
+
+            v_post_id,
+
+            v_image_path,
+
+            v_image_order
+
+        );
+
+    end loop;
+
+
+    -- Return the ID of the newly published post.
+
+    return v_post_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."publish_post"("p_community_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text", "p_image_paths" "text"[]) OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."renew_my_residency"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) RETURNS timestamp with time zone
@@ -2867,6 +3620,315 @@ $$;
 ALTER FUNCTION "public"."schedule_my_upcoming_lease"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."set_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_user_id uuid;
+
+    v_community_id uuid;
+
+begin
+
+    -- Identify the signed-in resident.
+
+    v_user_id := auth.uid();
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Only accept a like, dislike, or null.
+    -- Null means remove the existing reaction.
+
+    if p_reaction_type is not null
+        and p_reaction_type not in ('like', 'dislike')
+    then
+
+        raise exception 'Invalid reaction type.';
+
+    end if;
+
+
+    -- Find the active post and lock it while
+    -- processing the reaction.
+
+    select community_id
+
+    into v_community_id
+
+    from public.posts
+
+    where id = p_post_id
+
+    and deleted_at is null
+
+    for update;
+
+
+    -- Prevent reactions to unavailable posts.
+
+    if not found then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+
+    -- Confirm the resident belongs to this community.
+
+    if not public.has_community_access(v_community_id)
+    then
+
+        raise exception 'You cannot access this post.';
+
+    end if;
+
+
+    -- Remove the resident's existing reaction.
+
+    if p_reaction_type is null then
+
+        delete from public.post_reactions
+
+        where post_id = p_post_id
+
+        and user_id = v_user_id;
+
+
+    -- Otherwise, create or change their reaction.
+
+    else
+
+        insert into public.post_reactions (
+
+            post_id,
+
+            user_id,
+
+            reaction_type
+
+        )
+
+        values (
+
+            p_post_id,
+
+            v_user_id,
+
+            p_reaction_type
+
+        )
+
+        on conflict (post_id, user_id)
+
+        do update set
+
+            reaction_type = excluded.reaction_type;
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."set_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."set_post_removal_vote"("p_post_id" "uuid", "p_vote" boolean) RETURNS boolean
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_user_id uuid;
+
+    v_community_id uuid;
+
+    v_author_id uuid;
+
+    v_vote_count integer;
+
+begin
+
+    -- Identify the signed-in resident.
+
+    v_user_id := auth.uid();
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Require a valid voting action.
+
+    if p_vote is null then
+
+        raise exception 'Invalid voting action.';
+
+    end if;
+
+
+    -- Find and lock the active post.
+    -- This prevents simultaneous votes from
+    -- interfering with the removal threshold.
+
+    select community_id, author_id
+
+    into v_community_id, v_author_id
+
+    from public.posts
+
+    where id = p_post_id
+
+    and deleted_at is null
+
+    for update;
+
+
+    -- Prevent voting on unavailable posts.
+
+    if not found then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+
+    -- Confirm the resident belongs to this community.
+
+    if not public.has_community_access(v_community_id)
+    then
+
+        raise exception 'You cannot access this post.';
+
+    end if;
+
+
+    -- Authors can delete their own posts directly
+    -- instead of voting to remove them.
+
+    if v_author_id = v_user_id then
+
+        raise exception 'You cannot vote to remove your own post.';
+
+    end if;
+
+
+    -- Submit a removal vote.
+
+    if p_vote = true then
+
+        insert into public.post_removal_votes (
+
+            post_id,
+
+            user_id
+
+        )
+
+        values (
+
+            p_post_id,
+
+            v_user_id
+
+        )
+
+        on conflict (post_id, user_id)
+
+        do nothing;
+
+    else
+
+        -- Withdraw an existing removal vote.
+
+        delete from public.post_removal_votes
+
+        where post_id = p_post_id
+
+        and user_id = v_user_id;
+
+        return false;
+
+    end if;
+
+
+    -- Count unique voters who still have
+    -- verified access to this community.
+
+    select count(distinct votes.user_id)
+
+    into v_vote_count
+
+    from public.post_removal_votes votes
+
+    where votes.post_id = p_post_id
+
+    and exists (
+
+        select 1
+
+        from public.residencies r
+
+        join public.households h
+            on h.id = r.household_id
+
+        join public.units u
+            on u.id = h.unit_id
+
+        where r.user_id = votes.user_id
+
+        and u.community_id = v_community_id
+
+        and public.get_effective_residency_expiration(r.id)
+            > now()
+
+    );
+
+
+    -- Automatically hide the post when
+    -- it reaches 10 eligible removal votes.
+
+    if v_vote_count >= 10 then
+
+        update public.posts
+
+        set
+
+            deleted_at = now(),
+
+            deletion_reason = 'community_vote'
+
+        where id = p_post_id;
+
+        return true;
+
+    end if;
+
+
+    -- The post remains visible.
+
+    return false;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."set_post_removal_vote"("p_post_id" "uuid", "p_vote" boolean) OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."set_updated_at"() RETURNS "trigger"
     LANGUAGE "plpgsql"
     SET "search_path" TO ''
@@ -2884,6 +3946,54 @@ $$;
 
 
 ALTER FUNCTION "public"."set_updated_at"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."validate_comment_reply"() RETURNS "trigger"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Direct comments do not need a parent comment.
+
+    if new.parent_comment_id is null then
+
+        return new;
+
+    end if;
+
+
+    -- Confirm the parent comment exists,
+    -- belongs to the same post, and is not deleted.
+
+    if not exists (
+
+        select 1
+
+        from public.post_comments c
+
+        where c.id = new.parent_comment_id
+
+        and c.post_id = new.post_id
+
+        and c.deleted_at is null
+
+    ) then
+
+        raise exception 'This comment is unavailable.';
+
+    end if;
+
+
+    return new;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."validate_comment_reply"() OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."validate_upcoming_lease"("p_current_lease_type" "text", "p_current_lease_start_date" "date", "p_current_lease_end_date" "date", "p_current_verification_expires_at" timestamp with time zone, "p_new_lease_type" "text", "p_new_lease_start_date" "date", "p_new_lease_end_date" "date", "p_confirmed_at" timestamp with time zone) RETURNS timestamp with time zone
@@ -3230,6 +4340,82 @@ CREATE TABLE IF NOT EXISTS "public"."households" (
 ALTER TABLE "public"."households" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."post_comments" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "post_id" "uuid" NOT NULL,
+    "author_id" "uuid" DEFAULT "auth"."uid"() NOT NULL,
+    "parent_comment_id" "uuid",
+    "body" "text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "deleted_at" timestamp with time zone,
+    CONSTRAINT "prevent_self_reply" CHECK ((("parent_comment_id" IS NULL) OR ("parent_comment_id" <> "id"))),
+    CONSTRAINT "valid_comment_body" CHECK ((("char_length"(TRIM(BOTH FROM "body")) >= 1) AND ("char_length"(TRIM(BOTH FROM "body")) <= 2000)))
+);
+
+
+ALTER TABLE "public"."post_comments" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."post_images" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "post_id" "uuid" NOT NULL,
+    "storage_path" "text" NOT NULL,
+    "display_order" integer NOT NULL,
+    "alt_text" "text",
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    CONSTRAINT "valid_image_alt_text" CHECK ((("alt_text" IS NULL) OR ("char_length"("alt_text") <= 500))),
+    CONSTRAINT "valid_image_position" CHECK ((("display_order" >= 1) AND ("display_order" <= 5)))
+);
+
+
+ALTER TABLE "public"."post_images" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."post_reactions" (
+    "post_id" "uuid" NOT NULL,
+    "user_id" "uuid" DEFAULT "auth"."uid"() NOT NULL,
+    "reaction_type" "text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    CONSTRAINT "valid_post_reaction" CHECK (("reaction_type" = ANY (ARRAY['like'::"text", 'dislike'::"text"])))
+);
+
+
+ALTER TABLE "public"."post_reactions" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."post_removal_votes" (
+    "post_id" "uuid" NOT NULL,
+    "user_id" "uuid" DEFAULT "auth"."uid"() NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL
+);
+
+
+ALTER TABLE "public"."post_removal_votes" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."posts" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "community_id" "uuid" NOT NULL,
+    "author_id" "uuid" DEFAULT "auth"."uid"() NOT NULL,
+    "category" "text" DEFAULT 'general'::"text" NOT NULL,
+    "title" "text",
+    "body" "text",
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "deleted_at" timestamp with time zone,
+    "deletion_reason" "text",
+    CONSTRAINT "valid_post_body" CHECK ((("body" IS NULL) OR (("char_length"(TRIM(BOTH FROM "body")) >= 1) AND ("char_length"(TRIM(BOTH FROM "body")) <= 5000)))),
+    CONSTRAINT "valid_post_category" CHECK (("category" = ANY (ARRAY['general'::"text", 'question'::"text", 'event'::"text", 'recommendation'::"text"]))),
+    CONSTRAINT "valid_post_deletion" CHECK (((("deleted_at" IS NULL) AND ("deletion_reason" IS NULL)) OR (("deleted_at" IS NOT NULL) AND ("deletion_reason" IS NOT NULL) AND ("deletion_reason" = ANY (ARRAY['author_deleted'::"text", 'community_vote'::"text", 'admin_removed'::"text"]))))),
+    CONSTRAINT "valid_post_title" CHECK ((("title" IS NULL) OR (("char_length"(TRIM(BOTH FROM "title")) >= 1) AND ("char_length"(TRIM(BOTH FROM "title")) <= 150))))
+);
+
+
+ALTER TABLE "public"."posts" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."profiles" (
     "id" "uuid" NOT NULL,
     "first_name" "text" NOT NULL,
@@ -3359,6 +4545,36 @@ ALTER TABLE ONLY "public"."residency_upcoming_leases"
 
 
 
+ALTER TABLE ONLY "public"."post_comments"
+    ADD CONSTRAINT "post_comments_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."post_images"
+    ADD CONSTRAINT "post_images_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."post_images"
+    ADD CONSTRAINT "post_images_storage_path_key" UNIQUE ("storage_path");
+
+
+
+ALTER TABLE ONLY "public"."post_reactions"
+    ADD CONSTRAINT "post_reactions_pkey" PRIMARY KEY ("post_id", "user_id");
+
+
+
+ALTER TABLE ONLY "public"."post_removal_votes"
+    ADD CONSTRAINT "post_removal_votes_pkey" PRIMARY KEY ("post_id", "user_id");
+
+
+
+ALTER TABLE ONLY "public"."posts"
+    ADD CONSTRAINT "posts_pkey" PRIMARY KEY ("id");
+
+
+
 ALTER TABLE ONLY "public"."profiles"
     ADD CONSTRAINT "profiles_pkey" PRIMARY KEY ("id");
 
@@ -3384,6 +4600,16 @@ ALTER TABLE ONLY "public"."residency_upcoming_leases"
 
 
 
+ALTER TABLE ONLY "public"."post_comments"
+    ADD CONSTRAINT "unique_comment_per_post" UNIQUE ("post_id", "id");
+
+
+
+ALTER TABLE ONLY "public"."post_images"
+    ADD CONSTRAINT "unique_post_image_position" UNIQUE ("post_id", "display_order");
+
+
+
 ALTER TABLE ONLY "public"."units"
     ADD CONSTRAINT "units_community_id_unit_number_key" UNIQUE ("community_id", "unit_number");
 
@@ -3406,6 +4632,30 @@ CREATE UNIQUE INDEX "one_pending_request_per_user" ON "public"."residency_reques
 
 
 
+CREATE INDEX "post_comments_author_idx" ON "public"."post_comments" USING "btree" ("author_id");
+
+
+
+CREATE INDEX "post_comments_thread_idx" ON "public"."post_comments" USING "btree" ("post_id", "parent_comment_id", "created_at");
+
+
+
+CREATE INDEX "post_reactions_count_idx" ON "public"."post_reactions" USING "btree" ("post_id", "reaction_type");
+
+
+
+CREATE INDEX "posts_author_idx" ON "public"."posts" USING "btree" ("author_id");
+
+
+
+CREATE INDEX "posts_community_category_idx" ON "public"."posts" USING "btree" ("community_id", "category", "created_at" DESC) WHERE ("deleted_at" IS NULL);
+
+
+
+CREATE INDEX "posts_community_feed_idx" ON "public"."posts" USING "btree" ("community_id", "created_at" DESC, "id" DESC) WHERE ("deleted_at" IS NULL);
+
+
+
 CREATE INDEX "residency_renewals_history_idx" ON "public"."residency_renewals" USING "btree" ("residency_id", "confirmed_at" DESC);
 
 
@@ -3418,12 +4668,73 @@ CREATE INDEX "upcoming_lease_start_date_idx" ON "public"."residency_upcoming_lea
 
 
 
+CREATE OR REPLACE TRIGGER "post_comments_set_updated_at" BEFORE UPDATE ON "public"."post_comments" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "post_reactions_set_updated_at" BEFORE UPDATE ON "public"."post_reactions" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "posts_set_updated_at" BEFORE UPDATE ON "public"."posts" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
 CREATE OR REPLACE TRIGGER "profiles_set_updated_at" BEFORE UPDATE ON "public"."profiles" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "validate_post_comment_reply" BEFORE INSERT ON "public"."post_comments" FOR EACH ROW EXECUTE FUNCTION "public"."validate_comment_reply"();
 
 
 
 ALTER TABLE ONLY "public"."households"
     ADD CONSTRAINT "households_unit_id_fkey" FOREIGN KEY ("unit_id") REFERENCES "public"."units"("id");
+
+
+
+ALTER TABLE ONLY "public"."post_comments"
+    ADD CONSTRAINT "post_comments_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."post_comments"
+    ADD CONSTRAINT "post_comments_post_id_fkey" FOREIGN KEY ("post_id") REFERENCES "public"."posts"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."post_images"
+    ADD CONSTRAINT "post_images_post_id_fkey" FOREIGN KEY ("post_id") REFERENCES "public"."posts"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."post_reactions"
+    ADD CONSTRAINT "post_reactions_post_id_fkey" FOREIGN KEY ("post_id") REFERENCES "public"."posts"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."post_reactions"
+    ADD CONSTRAINT "post_reactions_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."post_removal_votes"
+    ADD CONSTRAINT "post_removal_votes_post_id_fkey" FOREIGN KEY ("post_id") REFERENCES "public"."posts"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."post_removal_votes"
+    ADD CONSTRAINT "post_removal_votes_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."posts"
+    ADD CONSTRAINT "posts_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."posts"
+    ADD CONSTRAINT "posts_community_id_fkey" FOREIGN KEY ("community_id") REFERENCES "public"."communities"("id");
 
 
 
@@ -3464,6 +4775,37 @@ ALTER TABLE ONLY "public"."residency_upcoming_leases"
 
 ALTER TABLE ONLY "public"."units"
     ADD CONSTRAINT "units_community_id_fkey" FOREIGN KEY ("community_id") REFERENCES "public"."communities"("id");
+
+
+
+ALTER TABLE ONLY "public"."post_comments"
+    ADD CONSTRAINT "valid_parent_comment" FOREIGN KEY ("post_id", "parent_comment_id") REFERENCES "public"."post_comments"("post_id", "id");
+
+
+
+CREATE POLICY "Residents can create community comments" ON "public"."post_comments" FOR INSERT TO "authenticated" WITH CHECK ((("author_id" = ( SELECT "auth"."uid"() AS "uid")) AND ("deleted_at" IS NULL) AND (EXISTS ( SELECT 1
+   FROM "public"."posts" "p"
+  WHERE (("p"."id" = "post_comments"."post_id") AND ("p"."deleted_at" IS NULL) AND "public"."has_community_access"("p"."community_id"))))));
+
+
+
+CREATE POLICY "Residents can create community posts" ON "public"."posts" FOR INSERT TO "authenticated" WITH CHECK ((("author_id" = ( SELECT "auth"."uid"() AS "uid")) AND ("deleted_at" IS NULL) AND ("deletion_reason" IS NULL) AND "public"."has_community_access"("community_id")));
+
+
+
+CREATE POLICY "Residents can view community comments" ON "public"."post_comments" FOR SELECT TO "authenticated" USING ((("deleted_at" IS NULL) AND (EXISTS ( SELECT 1
+   FROM "public"."posts" "p"
+  WHERE (("p"."id" = "post_comments"."post_id") AND ("p"."deleted_at" IS NULL) AND "public"."has_community_access"("p"."community_id"))))));
+
+
+
+CREATE POLICY "Residents can view community post images" ON "public"."post_images" FOR SELECT TO "authenticated" USING ((EXISTS ( SELECT 1
+   FROM "public"."posts" "p"
+  WHERE (("p"."id" = "post_images"."post_id") AND ("p"."deleted_at" IS NULL) AND "public"."has_community_access"("p"."community_id")))));
+
+
+
+CREATE POLICY "Residents can view community posts" ON "public"."posts" FOR SELECT TO "authenticated" USING ((("deleted_at" IS NULL) AND "public"."has_community_access"("community_id")));
 
 
 
@@ -3511,6 +4853,21 @@ ALTER TABLE "public"."communities" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "public"."households" ENABLE ROW LEVEL SECURITY;
 
 
+ALTER TABLE "public"."post_comments" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."post_images" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."post_reactions" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."post_removal_votes" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."posts" ENABLE ROW LEVEL SECURITY;
+
+
 ALTER TABLE "public"."profiles" ENABLE ROW LEVEL SECURITY;
 
 
@@ -3552,6 +4909,31 @@ REVOKE ALL ON FUNCTION "public"."calculate_residency_expiration"("p_lease_type" 
 
 
 
+REVOKE ALL ON FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."delete_my_post"("p_post_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."delete_my_post"("p_post_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."get_community_feed"("p_community_id" "uuid", "p_limit" integer, "p_offset" integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_community_feed"("p_community_id" "uuid", "p_limit" integer, "p_offset" integer) TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."get_effective_residency_expiration"("p_residency_id" "uuid") FROM PUBLIC;
 
 
@@ -3571,6 +4953,11 @@ GRANT ALL ON FUNCTION "public"."get_my_upcoming_leases"() TO "authenticated";
 
 
 
+REVOKE ALL ON FUNCTION "public"."get_post_comments"("p_post_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_post_comments"("p_post_id" "uuid") TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."has_community_access"("p_community_id" "uuid") FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."has_community_access"("p_community_id" "uuid") TO "authenticated";
 
@@ -3585,6 +4972,11 @@ REVOKE ALL ON FUNCTION "public"."process_upcoming_leases"() FROM PUBLIC;
 
 
 
+REVOKE ALL ON FUNCTION "public"."publish_post"("p_community_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text", "p_image_paths" "text"[]) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."publish_post"("p_community_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text", "p_image_paths" "text"[]) TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."renew_my_residency"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."renew_my_residency"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) TO "authenticated";
 
@@ -3592,6 +4984,20 @@ GRANT ALL ON FUNCTION "public"."renew_my_residency"("p_residency_id" "uuid", "p_
 
 REVOKE ALL ON FUNCTION "public"."schedule_my_upcoming_lease"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."schedule_my_upcoming_lease"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."set_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."set_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."set_post_removal_vote"("p_post_id" "uuid", "p_vote" boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."set_post_removal_vote"("p_post_id" "uuid", "p_vote" boolean) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."validate_comment_reply"() FROM PUBLIC;
 
 
 
@@ -3608,6 +5014,30 @@ GRANT REFERENCES,TRIGGER,TRUNCATE,MAINTAIN ON TABLE "public"."communities" TO "s
 GRANT REFERENCES,TRIGGER,TRUNCATE,MAINTAIN ON TABLE "public"."households" TO "anon";
 GRANT SELECT,REFERENCES,TRIGGER,TRUNCATE,MAINTAIN ON TABLE "public"."households" TO "authenticated";
 GRANT REFERENCES,TRIGGER,TRUNCATE,MAINTAIN ON TABLE "public"."households" TO "service_role";
+
+
+
+GRANT SELECT ON TABLE "public"."post_comments" TO "authenticated";
+
+
+
+GRANT INSERT("post_id") ON TABLE "public"."post_comments" TO "authenticated";
+
+
+
+GRANT INSERT("parent_comment_id") ON TABLE "public"."post_comments" TO "authenticated";
+
+
+
+GRANT INSERT("body") ON TABLE "public"."post_comments" TO "authenticated";
+
+
+
+GRANT SELECT ON TABLE "public"."post_images" TO "authenticated";
+
+
+
+GRANT SELECT ON TABLE "public"."posts" TO "authenticated";
 
 
 
