@@ -1137,6 +1137,966 @@ $$;
 ALTER FUNCTION "public"."calculate_residency_expiration"("p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirmed_at" timestamp with time zone) OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."can_discover_club"("p_club_id" "uuid") RETURNS boolean
+    LANGUAGE "sql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+    select exists (
+
+        select 1
+
+        from public.clubs c
+
+        where c.id = p_club_id
+
+        and c.status in ('active', 'archived')
+
+        and public.has_community_access(
+            c.community_id
+        )
+
+        and (
+
+            -- Public and private clubs are discoverable.
+
+            c.visibility in ('public', 'private')
+
+            or exists (
+
+                -- Hidden clubs are only discoverable
+                -- by active or invited members.
+
+                select 1
+
+                from public.club_memberships m
+
+                where m.club_id = c.id
+
+                and m.user_id = (select auth.uid())
+
+                and m.status in (
+                    'active',
+                    'invited'
+                )
+
+            )
+
+        )
+
+    );
+
+$$;
+
+
+ALTER FUNCTION "public"."can_discover_club"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."cancel_club_event"("p_event_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Identify the event's club.
+
+    select e.club_id
+
+    into v_club_id
+
+    from public.club_events e
+
+    where e.id = p_event_id
+
+    and e.cancelled_at is null;
+
+
+    if not found then
+        raise exception 'Event is unavailable.';
+    end if;
+
+
+    -- Lock the club before cancelling.
+
+    perform 1
+
+    from public.clubs
+
+    where id = v_club_id
+
+    for update;
+
+
+    if not found then
+        raise exception 'Event is unavailable.';
+    end if;
+
+
+    -- Allow organizers to cancel their own events.
+    -- Verified club leaders can also cancel events.
+
+    update public.club_events
+
+    set cancelled_at = now()
+
+    where id = p_event_id
+
+    and cancelled_at is null
+
+    and starts_at > now()
+
+    and (
+
+        created_by = auth.uid()
+
+        or public.has_club_leadership(v_club_id)
+
+    );
+
+
+    if not found then
+        raise exception 'Event cannot be cancelled.';
+    end if;
+
+
+    -- Cancellation preserves event history
+    -- and does not reset the inactivity clock.
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."cancel_club_event"("p_event_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."claim_club_leadership"("p_club_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Identify the resident claiming the club.
+
+    v_user_id uuid := auth.uid();
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Lock the club so two residents
+    -- cannot claim it simultaneously.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an existing, discoverable club.
+
+    if not found
+
+        or v_club.status not in ('active', 'archived')
+
+        or not public.can_discover_club(p_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Prevent claiming a club that still
+    -- has a verified creator or co-creator.
+
+    if exists (
+
+        select 1
+
+        from public.club_memberships m
+
+        where m.club_id = p_club_id
+
+        and m.status = 'active'
+
+        and m.role in ('creator', 'co_creator')
+
+        and public.user_has_community_access(
+
+            m.user_id,
+
+            v_club.community_id
+
+        )
+
+    ) then
+
+        raise exception 'This club still has active leadership.';
+
+    end if;
+
+
+    -- Existing verified members can claim
+    -- leadership before outside residents.
+
+    if not public.has_club_membership(p_club_id) then
+
+
+        -- Only public clubs can be claimed
+        -- by residents outside the club.
+
+        if v_club.visibility <> 'public' then
+
+            raise exception 'Club membership is required.';
+
+        end if;
+
+
+        -- Give existing verified members priority.
+
+        if exists (
+
+            select 1
+
+            from public.club_memberships m
+
+            where m.club_id = p_club_id
+
+            and m.status = 'active'
+
+            and public.user_has_community_access(
+
+                m.user_id,
+
+                v_club.community_id
+
+            )
+
+        ) then
+
+            raise exception 'Existing club members have priority.';
+
+        end if;
+
+
+        -- Prevent previously removed residents
+        -- from bypassing membership restrictions.
+
+        if exists (
+
+            select 1
+
+            from public.club_memberships m
+
+            where m.club_id = p_club_id
+
+            and m.user_id = v_user_id
+
+            and m.status = 'removed'
+
+        ) then
+
+            raise exception 'Club membership is unavailable.';
+
+        end if;
+
+    end if;
+
+
+    -- Remove outdated leadership privileges.
+    -- Preserve existing membership records.
+
+    update public.club_memberships
+
+    set role = 'member'
+
+    where club_id = p_club_id
+
+    and role in ('creator', 'co_creator');
+
+
+    -- Register the new club creator.
+
+    insert into public.club_memberships (
+
+        club_id,
+
+        user_id,
+
+        role,
+
+        status,
+
+        joined_at,
+
+        left_at
+
+    )
+
+    values (
+
+        p_club_id,
+
+        v_user_id,
+
+        'creator',
+
+        'active',
+
+        now(),
+
+        null
+
+    )
+
+    on conflict (club_id, user_id)
+
+    do update set
+
+        role = 'creator',
+
+        status = 'active',
+
+        joined_at = case
+
+            when public.club_memberships.status = 'active'
+
+            then public.club_memberships.joined_at
+
+            else now()
+
+        end,
+
+        left_at = null;
+
+
+    -- Clear the abandonment clock because
+    -- the club now has a verified member.
+
+    update public.clubs
+
+    set abandoned_at = null
+
+    where id = p_club_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."claim_club_leadership"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."create_club"("p_community_id" "uuid", "p_name" "text", "p_description" "text", "p_visibility" "text" DEFAULT 'public'::"text") RETURNS "uuid"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Store the resident's identity.
+
+    v_user_id uuid := auth.uid();
+
+
+    -- Store the newly created club ID.
+
+    v_club_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Require verified residency in the community.
+
+    if not public.has_community_access(
+        p_community_id
+    ) then
+
+        raise exception 'Verified residency is required.';
+
+    end if;
+
+
+    -- Validate the club name.
+
+    if p_name is null
+
+        or char_length(trim(p_name))
+            not between 1 and 100
+
+    then
+
+        raise exception 'Enter a club name between 1 and 100 characters.';
+
+    end if;
+
+
+    -- Validate the club description.
+
+    if p_description is not null
+
+        and char_length(trim(p_description)) > 2000
+
+    then
+
+        raise exception 'Club descriptions cannot exceed 2000 characters.';
+
+    end if;
+
+
+    -- Validate the selected privacy option.
+
+    if p_visibility is null
+
+        or p_visibility not in (
+            'public',
+            'private',
+            'hidden'
+        )
+
+    then
+
+        raise exception 'Select a valid club visibility.';
+
+    end if;
+
+
+    -- Create the club and start its
+    -- six-month inactivity clock.
+
+    insert into public.clubs (
+
+        community_id,
+
+        created_by,
+
+        name,
+
+        description,
+
+        visibility,
+
+        status,
+
+        last_activity_at
+
+    )
+
+    values (
+
+        p_community_id,
+
+        v_user_id,
+
+        trim(p_name),
+
+        nullif(trim(p_description), ''),
+
+        p_visibility,
+
+        'active',
+
+        now()
+
+    )
+
+    returning id into v_club_id;
+
+
+    -- Register the founder as the first
+    -- active member and club creator.
+
+    insert into public.club_memberships (
+
+        club_id,
+
+        user_id,
+
+        role,
+
+        status,
+
+        joined_at
+
+    )
+
+    values (
+
+        v_club_id,
+
+        v_user_id,
+
+        'creator',
+
+        'active',
+
+        now()
+
+    );
+
+
+    -- Return the newly created club ID.
+
+    return v_club_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."create_club"("p_community_id" "uuid", "p_name" "text", "p_description" "text", "p_visibility" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."create_club_comment"("p_post_id" "uuid", "p_body" "text", "p_parent_comment_id" "uuid" DEFAULT NULL::"uuid") RETURNS "uuid"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+    v_comment_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Validate the comment.
+
+    if p_body is null
+
+        or char_length(trim(p_body))
+            not between 1 and 2000
+
+    then
+
+        raise exception 'Enter a comment between 1 and 2000 characters.';
+
+    end if;
+
+
+    -- Identify the club associated with the post.
+
+    select cp.club_id
+
+    into v_club_id
+
+    from public.club_posts cp
+
+    where cp.id = p_post_id
+
+    and cp.deleted_at is null;
+
+
+    if not found then
+        raise exception 'Post is unavailable.';
+    end if;
+
+
+    -- Lock the club to prevent conflicting changes.
+
+    perform 1
+
+    from public.clubs
+
+    where id = v_club_id
+
+    for update;
+
+
+    -- Require active club membership.
+
+    if not found
+
+        or not public.has_club_access(v_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Confirm the post is still available.
+
+    perform 1
+
+    from public.club_posts
+
+    where id = p_post_id
+
+    and deleted_at is null
+
+    for update;
+
+
+    if not found then
+        raise exception 'Post is unavailable.';
+    end if;
+
+
+    -- Validate the parent comment when replying.
+
+    if p_parent_comment_id is not null then
+
+        perform 1
+
+        from public.club_post_comments
+
+        where id = p_parent_comment_id
+
+        and post_id = p_post_id
+
+        and deleted_at is null
+
+        for update;
+
+
+        if not found then
+
+            raise exception 'Comment is unavailable.';
+
+        end if;
+
+    end if;
+
+
+    -- Save the new comment or reply.
+
+    insert into public.club_post_comments (
+
+        post_id,
+
+        author_id,
+
+        parent_comment_id,
+
+        body
+
+    )
+
+    values (
+
+        p_post_id,
+
+        auth.uid(),
+
+        p_parent_comment_id,
+
+        trim(p_body)
+
+    )
+
+    returning id into v_comment_id;
+
+
+    -- Comments do not reset the inactivity clock.
+
+    return v_comment_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."create_club_comment"("p_post_id" "uuid", "p_body" "text", "p_parent_comment_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."create_club_event"("p_club_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) RETURNS "uuid"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_event_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Lock the club before creating an event.
+
+    perform 1
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require active club membership.
+
+    if not found
+
+        or not public.has_club_access(p_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Validate the event title.
+
+    if p_title is null
+
+        or char_length(trim(p_title))
+            not between 1 and 150
+
+    then
+
+        raise exception 'Enter an event title between 1 and 150 characters.';
+
+    end if;
+
+
+    -- Validate the event description.
+
+    if char_length(trim(p_description)) > 5000 then
+
+        raise exception 'Event descriptions cannot exceed 5000 characters.';
+
+    end if;
+
+
+    -- Validate the event location.
+
+    if char_length(trim(p_location)) > 300 then
+
+        raise exception 'Event locations cannot exceed 300 characters.';
+
+    end if;
+
+
+    -- Require a future event start date.
+
+    if p_starts_at is null
+
+        or p_starts_at <= now()
+
+    then
+
+        raise exception 'Select a future event start date.';
+
+    end if;
+
+
+    -- Validate the optional end date.
+
+    if p_ends_at is not null
+
+        and p_ends_at <= p_starts_at
+
+    then
+
+        raise exception 'The event must end after it starts.';
+
+    end if;
+
+
+    -- Create the event.
+
+    insert into public.club_events (
+
+        club_id,
+
+        created_by,
+
+        title,
+
+        description,
+
+        location,
+
+        starts_at,
+
+        ends_at
+
+    )
+
+    values (
+
+        p_club_id,
+
+        auth.uid(),
+
+        trim(p_title),
+
+        nullif(trim(p_description), ''),
+
+        nullif(trim(p_location), ''),
+
+        p_starts_at,
+
+        p_ends_at
+
+    )
+
+    returning id into v_event_id;
+
+
+    -- Restart the six-month inactivity clock.
+
+    update public.clubs
+
+    set
+
+        last_activity_at = now(),
+
+        abandoned_at = null
+
+    where id = p_club_id;
+
+
+    return v_event_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."create_club_event"("p_club_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."delete_my_club_comment"("p_comment_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Hide the comment while preserving replies.
+
+    update public.club_post_comments
+
+    set deleted_at = now()
+
+    where id = p_comment_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    if not found then
+        raise exception 'Comment is unavailable.';
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."delete_my_club_comment"("p_comment_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."delete_my_club_post"("p_post_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Hide the post without immediately
+    -- destroying its database record.
+
+    update public.club_posts
+
+    set
+
+        deleted_at = now(),
+
+        deletion_reason = 'author_deleted'
+
+    where id = p_post_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    -- Prevent residents from deleting
+    -- another resident's post.
+
+    if not found then
+        raise exception 'Post is unavailable.';
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."delete_my_club_post"("p_post_id" "uuid") OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") RETURNS "void"
     LANGUAGE "plpgsql" SECURITY DEFINER
     SET "search_path" TO ''
@@ -1212,6 +2172,515 @@ $$;
 
 
 ALTER FUNCTION "public"."delete_my_post"("p_post_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."edit_club"("p_club_id" "uuid", "p_name" "text", "p_description" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Find and lock the selected club.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an active club.
+
+    if not found
+
+        or v_club.status <> 'active'
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Require verified creator or co-creator
+    -- permissions.
+
+    if not public.has_club_leadership(p_club_id) then
+
+        raise exception 'Club leadership is required.';
+
+    end if;
+
+
+    -- Validate the club name.
+
+    if p_name is null
+
+        or char_length(trim(p_name))
+            not between 1 and 100
+
+    then
+
+        raise exception 'Enter a club name between 1 and 100 characters.';
+
+    end if;
+
+
+    -- Validate the club description.
+
+    if p_description is not null
+
+        and char_length(trim(p_description)) > 2000
+
+    then
+
+        raise exception 'Club descriptions cannot exceed 2000 characters.';
+
+    end if;
+
+
+    -- Update the club details without changing
+    -- its membership or inactivity clock.
+
+    update public.clubs
+
+    set
+
+        name = trim(p_name),
+
+        description = nullif(
+            trim(p_description), ''
+        )
+
+    where id = p_club_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."edit_club"("p_club_id" "uuid", "p_name" "text", "p_description" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."edit_club_event"("p_event_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Identify the event's club.
+
+    select e.club_id
+
+    into v_club_id
+
+    from public.club_events e
+
+    where e.id = p_event_id
+
+    and e.cancelled_at is null;
+
+
+    if not found then
+        raise exception 'Event is unavailable.';
+    end if;
+
+
+    -- Lock the club before editing.
+
+    perform 1
+
+    from public.clubs
+
+    where id = v_club_id
+
+    for update;
+
+
+    -- Require active club membership.
+
+    if not found
+
+        or not public.has_club_access(v_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Validate the event title.
+
+    if p_title is null
+
+        or char_length(trim(p_title))
+            not between 1 and 150
+
+    then
+
+        raise exception 'Enter a valid event title.';
+
+    end if;
+
+
+    -- Validate the description and location.
+
+    if char_length(trim(p_description)) > 5000
+
+        or char_length(trim(p_location)) > 300
+
+    then
+
+        raise exception 'Event details are too long.';
+
+    end if;
+
+
+    -- Validate the event dates.
+
+    if p_starts_at is null
+
+        or p_starts_at <= now()
+
+        or (
+
+            p_ends_at is not null
+
+            and p_ends_at <= p_starts_at
+
+        )
+
+    then
+
+        raise exception 'Select valid future event dates.';
+
+    end if;
+
+
+    -- Allow the organizer or club leaders
+    -- to edit upcoming events.
+
+    update public.club_events
+
+    set
+
+        title = trim(p_title),
+
+        description = nullif(trim(p_description), ''),
+
+        location = nullif(trim(p_location), ''),
+
+        starts_at = p_starts_at,
+
+        ends_at = p_ends_at
+
+    where id = p_event_id
+
+    and cancelled_at is null
+
+    and starts_at > now()
+
+    and (
+
+        created_by = auth.uid()
+
+        or public.has_club_leadership(v_club_id)
+
+    );
+
+
+    if not found then
+        raise exception 'Event cannot be edited.';
+    end if;
+
+
+    -- Editing does not reset the inactivity clock.
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."edit_club_event"("p_event_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."edit_my_club_comment"("p_comment_id" "uuid", "p_body" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+    v_post_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Validate the updated comment.
+
+    if p_body is null
+
+        or char_length(trim(p_body))
+            not between 1 and 2000
+
+    then
+
+        raise exception 'Enter a comment between 1 and 2000 characters.';
+
+    end if;
+
+
+    -- Find the resident's own comment.
+
+    select cp.club_id, cp.id
+
+    into v_club_id, v_post_id
+
+    from public.club_post_comments cc
+
+    join public.club_posts cp
+
+        on cp.id = cc.post_id
+
+    where cc.id = p_comment_id
+
+    and cc.author_id = auth.uid()
+
+    and cc.deleted_at is null
+
+    and cp.deleted_at is null;
+
+
+    if not found then
+        raise exception 'Comment is unavailable.';
+    end if;
+
+
+    -- Lock the club before editing.
+
+    perform 1
+
+    from public.clubs
+
+    where id = v_club_id
+
+    for update;
+
+
+    -- Require active club membership.
+
+    if not found
+
+        or not public.has_club_access(v_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Confirm the post has not been deleted.
+
+    perform 1
+
+    from public.club_posts
+
+    where id = v_post_id
+
+    and deleted_at is null
+
+    for update;
+
+
+    if not found then
+        raise exception 'Post is unavailable.';
+    end if;
+
+
+    -- Update only the resident's own comment.
+
+    update public.club_post_comments
+
+    set body = trim(p_body)
+
+    where id = p_comment_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    if not found then
+        raise exception 'Comment is unavailable.';
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."edit_my_club_comment"("p_comment_id" "uuid", "p_body" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."edit_my_club_post"("p_post_id" "uuid", "p_title" "text", "p_body" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+        raise exception 'You must be signed in.';
+    end if;
+
+
+    -- Identify the club associated with the post.
+
+    select club_id
+
+    into v_club_id
+
+    from public.club_posts
+
+    where id = p_post_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    if not found then
+        raise exception 'Post is unavailable.';
+    end if;
+
+
+    -- Lock the club to prevent conflicting changes.
+
+    perform 1
+
+    from public.clubs
+
+    where id = v_club_id
+
+    for update;
+
+
+    -- Require active club membership.
+
+    if not found
+
+        or not public.has_club_access(v_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Validate the post title.
+
+    if p_title is not null
+
+        and char_length(trim(p_title)) > 150
+
+    then
+
+        raise exception 'Post titles cannot exceed 150 characters.';
+
+    end if;
+
+
+    -- Validate the post content.
+
+    if p_body is null
+
+        or char_length(trim(p_body))
+            not between 1 and 5000
+
+    then
+
+        raise exception 'Enter a post between 1 and 5000 characters.';
+
+    end if;
+
+
+    -- Update the resident's own post.
+    -- Do not reset the club's inactivity clock.
+
+    update public.club_posts
+
+    set
+
+        title = nullif(trim(p_title), ''),
+
+        body = trim(p_body)
+
+    where id = p_post_id
+
+    and author_id = auth.uid()
+
+    and deleted_at is null;
+
+
+    if not found then
+        raise exception 'Post is unavailable.';
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."edit_my_club_post"("p_post_id" "uuid", "p_title" "text", "p_body" "text") OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") RETURNS "void"
@@ -1362,6 +2831,816 @@ $$;
 
 
 ALTER FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_club_events"("p_club_id" "uuid") RETURNS TABLE("event_id" "uuid", "organizer_id" "uuid", "organizer_name" "text", "title" "text", "description" "text", "location" "text", "starts_at" timestamp with time zone, "ends_at" timestamp with time zone, "cancelled_at" timestamp with time zone, "is_own_event" boolean, "can_manage" boolean)
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Require verified club membership.
+    -- Archived event history remains accessible.
+
+    if auth.uid() is null
+
+        or not public.has_club_membership(p_club_id)
+
+    then
+
+        raise exception 'Club membership is required.';
+
+    end if;
+
+
+    -- Retrieve event information.
+
+    return query
+
+    select
+
+        e.id,
+
+        e.created_by,
+
+        coalesce(
+
+            nullif(trim(p.display_name), ''),
+
+            p.first_name || ' ' ||
+                left(p.last_name, 1) || '.'
+
+        ),
+
+        e.title,
+
+        e.description,
+
+        e.location,
+
+        e.starts_at,
+
+        e.ends_at,
+
+        e.cancelled_at,
+
+        e.created_by = auth.uid(),
+
+        (
+
+            e.cancelled_at is null
+
+            and e.starts_at > now()
+
+            and public.has_club_access(p_club_id)
+
+            and (
+
+                e.created_by = auth.uid()
+
+                or public.has_club_leadership(p_club_id)
+
+            )
+
+        )
+
+    from public.club_events e
+
+    join public.profiles p
+
+        on p.id = e.created_by
+
+    where e.club_id = p_club_id
+
+
+    -- Display upcoming events first,
+    -- followed by event history.
+
+    order by
+
+        case
+
+            when e.starts_at >= now()
+
+                and e.cancelled_at is null
+
+            then 0
+
+            else 1
+
+        end,
+
+        case
+
+            when e.starts_at >= now()
+
+                and e.cancelled_at is null
+
+            then e.starts_at
+
+        end asc,
+
+        e.starts_at desc,
+
+        e.id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_club_events"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_club_feed"("p_club_id" "uuid", "p_limit" integer DEFAULT 20, "p_offset" integer DEFAULT 0) RETURNS TABLE("post_id" "uuid", "author_id" "uuid", "author_name" "text", "author_avatar_url" "text", "title" "text", "body" "text", "created_at" timestamp with time zone, "updated_at" timestamp with time zone, "is_own_post" boolean, "like_count" bigint, "dislike_count" bigint, "comment_count" bigint, "my_reaction" "text")
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Require verified club membership.
+
+    if auth.uid() is null
+
+        or not public.has_club_membership(p_club_id)
+
+    then
+
+        raise exception 'Club membership is required.';
+
+    end if;
+
+
+    -- Retrieve posts and their engagement counts.
+
+    return query
+
+    select
+
+        cp.id,
+
+        cp.author_id,
+
+        coalesce(
+
+            nullif(trim(p.display_name), ''),
+
+            p.first_name || ' ' ||
+                left(p.last_name, 1) || '.'
+
+        ),
+
+        p.avatar_url,
+
+        cp.title,
+
+        cp.body,
+
+        cp.created_at,
+
+        cp.updated_at,
+
+        cp.author_id = auth.uid(),
+
+
+        -- Return total likes and dislikes.
+
+        reactions.likes,
+
+        reactions.dislikes,
+
+
+        -- Return the number of active comments.
+
+        comments.total,
+
+
+        -- Return only the current resident's reaction.
+
+        mr.reaction_type
+
+
+    from public.club_posts cp
+
+    join public.profiles p
+
+        on p.id = cp.author_id
+
+
+    -- Count likes and dislikes.
+
+    cross join lateral (
+
+        select
+
+            count(*) filter (
+
+                where r.reaction_type = 'like'
+
+            ) as likes,
+
+            count(*) filter (
+
+                where r.reaction_type = 'dislike'
+
+            ) as dislikes
+
+        from public.club_post_reactions r
+
+        where r.post_id = cp.id
+
+    ) reactions
+
+
+    -- Count comments and replies.
+    -- Exclude deleted comments.
+
+    cross join lateral (
+
+        select count(*) as total
+
+        from public.club_post_comments cc
+
+        where cc.post_id = cp.id
+
+        and cc.deleted_at is null
+
+    ) comments
+
+
+    -- Retrieve the current resident's reaction.
+
+    left join public.club_post_reactions mr
+
+        on mr.post_id = cp.id
+
+        and mr.user_id = auth.uid()
+
+
+    -- Restrict results to the selected club.
+
+    where cp.club_id = p_club_id
+
+    and cp.deleted_at is null
+
+
+    -- Display the newest posts first.
+
+    order by cp.created_at desc, cp.id desc
+
+
+    -- Load posts in manageable batches.
+
+    limit least(
+        greatest(coalesce(p_limit, 20), 1),
+        50
+    )
+
+    offset greatest(coalesce(p_offset, 0), 0);
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_club_feed"("p_club_id" "uuid", "p_limit" integer, "p_offset" integer) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_club_members"("p_club_id" "uuid") RETURNS TABLE("user_id" "uuid", "display_name" "text", "avatar_url" "text", "role" "text", "membership_status" "text", "joined_at" timestamp with time zone, "requested_at" timestamp with time zone)
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Store the club's community ID.
+
+    v_community_id uuid;
+
+
+    -- Determine whether the resident
+    -- has club leadership permissions.
+
+    v_is_leader boolean;
+
+begin
+
+    -- Require verified club membership.
+    -- Archived club members can still view members.
+
+    if auth.uid() is null
+
+        or not public.has_club_membership(p_club_id)
+
+    then
+
+        raise exception 'Club membership is required.';
+
+    end if;
+
+
+    -- Identify the club's apartment community.
+
+    select c.community_id
+
+    into v_community_id
+
+    from public.clubs c
+
+    where c.id = p_club_id;
+
+
+    -- Check whether the resident is a leader.
+
+    v_is_leader :=
+        public.has_club_leadership(p_club_id);
+
+
+    -- Retrieve authorized membership information.
+
+    return query
+
+    select
+
+        m.user_id,
+
+
+        -- Use the resident's chosen display name.
+        -- Otherwise use their first name and last initial.
+
+        coalesce(
+
+            nullif(trim(p.display_name), ''),
+
+            p.first_name || ' ' ||
+                left(p.last_name, 1) || '.'
+
+        ),
+
+
+        p.avatar_url,
+
+        m.role,
+
+        m.status,
+
+        m.joined_at,
+
+        case
+
+            when m.status in ('pending', 'invited')
+
+            then m.updated_at
+
+            else null
+
+        end
+
+
+    from public.club_memberships m
+
+
+    -- Retrieve the resident's profile information.
+
+    join public.profiles p
+
+        on p.id = m.user_id
+
+
+    -- Only retrieve memberships for this club.
+
+    where m.club_id = p_club_id
+
+
+    -- Only include currently verified residents.
+
+    and public.user_has_community_access(
+
+        m.user_id,
+
+        v_community_id
+
+    )
+
+
+    -- All members can see active members.
+    -- Only leaders can see requests and invitations.
+
+    and (
+
+        m.status = 'active'
+
+        or (
+
+            v_is_leader
+
+            and m.status in ('pending', 'invited')
+
+        )
+
+    )
+
+
+    -- Display creators first, followed by
+    -- co-creators, members, and pending requests.
+
+    order by
+
+        case
+
+            when m.status = 'pending' then 3
+
+            when m.status = 'invited' then 4
+
+            when m.role = 'creator' then 0
+
+            when m.role = 'co_creator' then 1
+
+            else 2
+
+        end,
+
+        lower(
+
+            coalesce(
+
+                nullif(trim(p.display_name), ''),
+
+                p.first_name || ' ' ||
+                    left(p.last_name, 1) || '.'
+
+            )
+
+        ),
+
+        m.user_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_club_members"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_club_post_comments"("p_post_id" "uuid") RETURNS TABLE("comment_id" "uuid", "parent_comment_id" "uuid", "author_id" "uuid", "author_name" "text", "author_avatar_url" "text", "body" "text", "created_at" timestamp with time zone, "updated_at" timestamp with time zone, "is_own_comment" boolean, "is_deleted" boolean)
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+begin
+
+    -- Identify the club associated with the post.
+
+    select cp.club_id
+
+    into v_club_id
+
+    from public.club_posts cp
+
+    where cp.id = p_post_id
+
+    and cp.deleted_at is null;
+
+
+    -- Require verified membership.
+    -- Archived club history remains readable.
+
+    if not found
+
+        or auth.uid() is null
+
+        or not public.has_club_membership(v_club_id)
+
+    then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+
+    -- Retrieve comments and their authors.
+
+    return query
+
+    select
+
+        cc.id,
+
+        cc.parent_comment_id,
+
+
+        -- Hide the identity of deleted comments.
+
+        case
+
+            when cc.deleted_at is null
+
+            then cc.author_id
+
+            else null
+
+        end,
+
+
+        case
+
+            when cc.deleted_at is null
+
+            then coalesce(
+
+                nullif(trim(p.display_name), ''),
+
+                p.first_name || ' ' ||
+                    left(p.last_name, 1) || '.'
+
+            )
+
+            else null
+
+        end,
+
+
+        case
+
+            when cc.deleted_at is null
+
+            then p.avatar_url
+
+            else null
+
+        end,
+
+
+        -- Preserve reply threads when
+        -- a parent comment is deleted.
+
+        case
+
+            when cc.deleted_at is null
+
+            then cc.body
+
+            else '[Comment deleted]'
+
+        end,
+
+        cc.created_at,
+
+        cc.updated_at,
+
+        (
+
+            cc.author_id = auth.uid()
+
+            and cc.deleted_at is null
+
+        ),
+
+        cc.deleted_at is not null
+
+
+    from public.club_post_comments cc
+
+    join public.profiles p
+
+        on p.id = cc.author_id
+
+    where cc.post_id = p_post_id
+
+    order by cc.created_at, cc.id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_club_post_comments"("p_post_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."get_community_clubs"("p_community_id" "uuid") RETURNS TABLE("club_id" "uuid", "name" "text", "description" "text", "cover_image_path" "text", "visibility" "text", "status" "text", "founder_name" "text", "created_at" timestamp with time zone, "last_activity_at" timestamp with time zone, "archived_at" timestamp with time zone, "member_count" bigint, "my_membership_status" "text", "my_role" "text", "can_claim" boolean, "can_restore" boolean)
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+begin
+
+    -- Require verified community residency.
+
+    if auth.uid() is null
+
+        or not public.has_community_access(
+            p_community_id
+        )
+
+    then
+
+        raise exception 'Verified residency is required.';
+
+    end if;
+
+
+    -- Retrieve the club directory.
+
+    return query
+
+    select
+
+        c.id,
+
+        c.name,
+
+        c.description,
+
+        c.cover_image_path,
+
+        c.visibility,
+
+        c.status,
+
+
+        -- Preserve the original founder's credit.
+
+        coalesce(
+
+            nullif(trim(p.display_name), ''),
+
+            p.first_name || ' ' ||
+                left(p.last_name, 1) || '.'
+
+        ),
+
+
+        c.created_at,
+
+        c.last_activity_at,
+
+        c.archived_at,
+
+
+        -- Count only members who currently
+        -- have verified community residency.
+
+        members.total,
+
+
+        -- Retrieve the current resident's
+        -- membership status and role.
+
+        m.status,
+
+        case
+
+            when m.status = 'active'
+                then m.role
+
+            else null
+
+        end,
+
+
+        -- Determine whether the current resident
+        -- is eligible to claim leadership.
+
+        (
+
+            leaders.total = 0
+
+            and (
+
+                coalesce(m.status = 'active', false)
+
+                or (
+
+                    c.visibility = 'public'
+
+                    and members.total = 0
+
+                    and m.status is distinct from 'removed'
+
+                )
+
+            )
+
+        ),
+
+
+        -- Determine whether the current resident
+        -- can restore an archived club.
+
+        (
+
+            c.status = 'archived'
+
+            and public.has_club_leadership(c.id)
+
+        )
+
+
+    from public.clubs c
+
+
+    -- Retrieve the original founder's profile.
+
+    join public.profiles p
+
+        on p.id = c.created_by
+
+
+    -- Retrieve only the current resident's membership.
+
+    left join public.club_memberships m
+
+        on m.club_id = c.id
+
+        and m.user_id = auth.uid()
+
+
+    -- Count currently verified club members.
+
+    cross join lateral (
+
+        select count(*) as total
+
+        from public.club_memberships cm
+
+        where cm.club_id = c.id
+
+        and cm.status = 'active'
+
+        and public.user_has_community_access(
+
+            cm.user_id,
+
+            c.community_id
+
+        )
+
+    ) members
+
+
+    -- Count currently verified club leaders.
+
+    cross join lateral (
+
+        select count(*) as total
+
+        from public.club_memberships cm
+
+        where cm.club_id = c.id
+
+        and cm.status = 'active'
+
+        and cm.role in ('creator', 'co_creator')
+
+        and public.user_has_community_access(
+
+            cm.user_id,
+
+            c.community_id
+
+        )
+
+    ) leaders
+
+
+    -- Restrict results to discoverable clubs
+    -- within the selected community.
+
+    where c.community_id = p_community_id
+
+    and public.can_discover_club(c.id)
+
+
+    -- Display active clubs before archived clubs.
+    -- Sort clubs alphabetically within each group.
+
+    order by
+
+        case
+
+            when c.status = 'active' then 0
+
+            else 1
+
+        end,
+
+        lower(c.name),
+
+        c.id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."get_community_clubs"("p_community_id" "uuid") OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."get_community_feed"("p_community_id" "uuid", "p_limit" integer DEFAULT 20, "p_offset" integer DEFAULT 0) RETURNS TABLE("post_id" "uuid", "author_id" "uuid", "author_name" "text", "author_avatar_url" "text", "category" "text", "title" "text", "body" "text", "created_at" timestamp with time zone, "updated_at" timestamp with time zone, "is_own_post" boolean, "like_count" bigint, "dislike_count" bigint, "comment_count" bigint, "my_reaction" "text", "my_removal_vote" boolean, "images" "jsonb")
@@ -2488,6 +4767,99 @@ $$;
 ALTER FUNCTION "public"."get_post_comments"("p_post_id" "uuid") OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."has_club_access"("p_club_id" "uuid") RETURNS boolean
+    LANGUAGE "sql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+    select exists (
+
+        select 1
+
+        from public.clubs c
+
+        where c.id = p_club_id
+
+        and c.status = 'active'
+
+        and public.has_club_membership(c.id)
+
+    );
+
+$$;
+
+
+ALTER FUNCTION "public"."has_club_access"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."has_club_leadership"("p_club_id" "uuid") RETURNS boolean
+    LANGUAGE "sql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+    select exists (
+
+        select 1
+
+        from public.club_memberships m
+
+        where m.club_id = p_club_id
+
+        and m.user_id = (select auth.uid())
+
+        and m.status = 'active'
+
+        and m.role in (
+            'creator',
+            'co_creator'
+        )
+
+        and public.has_club_membership(
+            m.club_id
+        )
+
+    );
+
+$$;
+
+
+ALTER FUNCTION "public"."has_club_leadership"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."has_club_membership"("p_club_id" "uuid") RETURNS boolean
+    LANGUAGE "sql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+    select exists (
+
+        select 1
+
+        from public.club_memberships m
+
+        join public.clubs c
+            on c.id = m.club_id
+
+        where m.club_id = p_club_id
+
+        and m.user_id = (select auth.uid())
+
+        and m.status = 'active'
+
+        and c.status in ('active', 'archived')
+
+        and public.has_community_access(
+            c.community_id
+        )
+
+    );
+
+$$;
+
+
+ALTER FUNCTION "public"."has_club_membership"("p_club_id" "uuid") OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."has_community_access"("p_community_id" "uuid") RETURNS boolean
     LANGUAGE "sql" STABLE SECURITY DEFINER
     SET "search_path" TO ''
@@ -2667,6 +5039,717 @@ $$;
 ALTER FUNCTION "public"."has_residential_access"("p_household_id" "uuid", "p_unit_id" "uuid") OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."invite_to_club"("p_club_id" "uuid", "p_user_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Identify the resident sending the invitation.
+
+    v_inviter_id uuid := auth.uid();
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+begin
+
+    -- Require the inviter to be signed in.
+
+    if v_inviter_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Find and lock the selected club.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an active club and verified leadership.
+
+    if not found
+
+        or v_club.status <> 'active'
+
+        or not public.has_club_leadership(p_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Prevent residents from inviting themselves.
+
+    if p_user_id is null
+
+        or p_user_id = v_inviter_id
+
+    then
+
+        raise exception 'Select another resident.';
+
+    end if;
+
+
+    -- Confirm that the invited resident has
+    -- valid residency in the same community.
+
+    if not exists (
+
+        select 1
+
+        from public.residencies r
+
+        join public.households h
+            on h.id = r.household_id
+
+        join public.units u
+            on u.id = h.unit_id
+
+        join public.communities c
+            on c.id = u.community_id
+
+        where r.user_id = p_user_id
+
+        and c.id = v_club.community_id
+
+        and r.verification_status = 'verified'
+
+        and r.verified_at is not null
+
+        and r.verified_at <= now()
+
+        and r.moved_out_at is null
+
+        and h.ended_at is null
+
+        and h.started_at <= now()
+
+        and u.is_active = true
+
+        and c.is_active = true
+
+        and public.get_effective_residency_expiration(
+            r.id
+        ) > now()
+
+    ) then
+
+        raise exception 'Resident is unavailable.';
+
+    end if;
+
+
+    -- Create an invitation for the resident.
+
+    insert into public.club_memberships (
+
+        club_id,
+
+        user_id,
+
+        role,
+
+        status,
+
+        invited_by
+
+    )
+
+    values (
+
+        p_club_id,
+
+        p_user_id,
+
+        'member',
+
+        'invited',
+
+        v_inviter_id
+
+    )
+
+
+    -- Reuse an existing membership record
+    -- without creating duplicate memberships.
+
+    on conflict (club_id, user_id)
+
+    do update set
+
+        role = 'member',
+
+        status = 'invited',
+
+        invited_by = v_inviter_id,
+
+        joined_at = null,
+
+        left_at = null
+
+
+    -- Do not overwrite active memberships
+    -- or existing invitations.
+
+    where public.club_memberships.status in (
+
+        'pending',
+
+        'declined',
+
+        'left',
+
+        'removed'
+
+    );
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."invite_to_club"("p_club_id" "uuid", "p_user_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."join_club"("p_club_id" "uuid") RETURNS "text"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Identify the current resident.
+
+    v_user_id uuid := auth.uid();
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+    -- Store any existing membership.
+
+    v_membership public.club_memberships%rowtype;
+
+    -- Store the new membership status.
+
+    v_status text;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Find and lock the selected club.
+    -- This prevents conflicting membership changes.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an active and discoverable club.
+
+    if not found
+
+        or v_club.status <> 'active'
+
+        or not public.can_discover_club(p_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Find any existing membership record.
+
+    select *
+
+    into v_membership
+
+    from public.club_memberships
+
+    where club_id = p_club_id
+
+    and user_id = v_user_id
+
+    for update;
+
+
+    -- Avoid creating duplicate memberships.
+
+    if v_membership.status = 'active' then
+
+        return 'active';
+
+    end if;
+
+
+    -- Avoid creating duplicate membership requests.
+
+    if v_membership.status = 'pending' then
+
+        return 'pending';
+
+    end if;
+
+
+    -- Prevent removed members from rejoining
+    -- without a new invitation.
+
+    if v_membership.status = 'removed' then
+
+        raise exception 'A new invitation is required.';
+
+    end if;
+
+
+    -- Determine how the resident can join.
+
+    if v_membership.status = 'invited' then
+
+        -- Accept an existing invitation.
+
+        v_status := 'active';
+
+    elsif v_club.visibility = 'public' then
+
+        -- Public clubs allow immediate membership.
+
+        v_status := 'active';
+
+    elsif v_club.visibility = 'private' then
+
+        -- Private clubs require leader approval.
+
+        v_status := 'pending';
+
+    else
+
+        -- Hidden clubs require an invitation.
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Create or update the resident's membership.
+
+    insert into public.club_memberships (
+
+        club_id,
+
+        user_id,
+
+        role,
+
+        status,
+
+        joined_at,
+
+        left_at
+
+    )
+
+    values (
+
+        p_club_id,
+
+        v_user_id,
+
+        'member',
+
+        v_status,
+
+        case
+
+            when v_status = 'active' then now()
+
+            else null
+
+        end,
+
+        null
+
+    )
+
+    on conflict (club_id, user_id)
+
+    do update set
+
+        role = 'member',
+
+        status = excluded.status,
+
+        joined_at = excluded.joined_at,
+
+        left_at = null;
+
+
+    -- Return the resident's membership status.
+
+    return v_status;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."join_club"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."leave_club"("p_club_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Identify the current resident.
+
+    v_user_id uuid := auth.uid();
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Lock the club to prevent conflicting
+    -- membership and leadership changes.
+
+    perform 1
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Update only the resident's own membership.
+
+    update public.club_memberships
+
+    set
+
+        -- Decline invitations or leave the club.
+
+        status = case
+
+            when status = 'invited'
+                then 'declined'
+
+            else 'left'
+
+        end,
+
+
+        -- Relinquish any leadership privileges.
+
+        role = 'member',
+
+
+        -- Record when the resident left.
+
+        left_at = now()
+
+
+    where club_id = p_club_id
+
+    and user_id = v_user_id
+
+    and status in (
+
+        'active',
+
+        'pending',
+
+        'invited'
+
+    );
+
+
+    -- Prevent unauthorized membership changes.
+
+    if not found then
+
+        raise exception 'Membership is unavailable.';
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."leave_club"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."process_club_lifecycle"() RETURNS TABLE("checked_count" integer, "archived_count" integer, "abandonment_started_count" integer, "abandonment_cleared_count" integer, "deleted_count" integer, "failed_count" integer)
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+    v_club public.clubs%rowtype;
+
+    v_has_verified_members boolean;
+
+begin
+
+    -- Initialize the processing counters.
+
+    checked_count := 0;
+
+    archived_count := 0;
+
+    abandonment_started_count := 0;
+
+    abandonment_cleared_count := 0;
+
+    deleted_count := 0;
+
+    failed_count := 0;
+
+
+    -- Process active and archived clubs.
+    -- Moderation-related removals are excluded.
+
+    for v_club_id in
+
+        select c.id
+
+        from public.clubs c
+
+        where c.status in ('active', 'archived')
+
+        order by c.id
+
+    loop
+
+        checked_count := checked_count + 1;
+
+        begin
+
+            -- Lock the club before making changes.
+
+            select *
+
+            into v_club
+
+            from public.clubs
+
+            where id = v_club_id
+
+            for update skip locked;
+
+
+            -- Skip unavailable or busy clubs.
+
+            if not found
+
+                or v_club.status not in (
+                    'active', 'archived'
+                )
+
+            then
+
+                continue;
+
+            end if;
+
+
+            -- Check whether any active club member
+            -- still has verified community residency.
+
+            select exists (
+
+                select 1
+
+                from public.club_memberships m
+
+                where m.club_id = v_club.id
+
+                and m.status = 'active'
+
+                and public.user_has_community_access(
+
+                    m.user_id,
+
+                    v_club.community_id
+
+                )
+
+            )
+
+            into v_has_verified_members;
+
+
+            -- ==================================
+            -- 2. HANDLE ABANDONMENT
+            -- ==================================
+
+            -- Public clubs are preserved.
+            -- Clubs with verified members are
+            -- no longer considered abandoned.
+
+            if v_club.visibility = 'public'
+
+                or v_has_verified_members
+
+            then
+
+                if v_club.abandoned_at is not null then
+
+                    update public.clubs
+
+                    set abandoned_at = null
+
+                    where id = v_club.id;
+
+                    abandonment_cleared_count :=
+                        abandonment_cleared_count + 1;
+
+                end if;
+
+
+            -- Private and hidden clubs without
+            -- verified members enter a grace period.
+
+            elsif v_club.abandoned_at is null then
+
+                update public.clubs
+
+                set abandoned_at = now()
+
+                where id = v_club.id;
+
+                abandonment_started_count :=
+                    abandonment_started_count + 1;
+
+
+            -- Delete private or hidden clubs after
+            -- the 30-day abandonment period.
+
+            elsif v_club.abandoned_at
+                <= now() - interval '30 days'
+
+            then
+
+                delete from public.clubs
+
+                where id = v_club.id;
+
+                deleted_count := deleted_count + 1;
+
+
+                -- Skip further processing because
+                -- the club no longer exists.
+
+                continue;
+
+            end if;
+
+
+            -- ==================================
+            -- 3. HANDLE INACTIVITY
+            -- ==================================
+
+            -- Archive clubs after six calendar months
+            -- without a new post or event.
+
+            if v_club.status = 'active'
+
+                and v_club.last_activity_at
+                    <= now() - interval '6 months'
+
+            then
+
+                update public.clubs
+
+                set
+
+                    status = 'archived',
+
+                    archived_at = now()
+
+                where id = v_club.id;
+
+                archived_count := archived_count + 1;
+
+            end if;
+
+
+        -- Continue processing other clubs
+        -- if an individual club fails.
+
+        exception when others then
+
+            failed_count := failed_count + 1;
+
+            raise warning
+
+                'Club lifecycle processing failed for %: %',
+
+                v_club_id,
+
+                sqlerrm;
+
+        end;
+
+    end loop;
+
+
+    -- Return the processing results.
+
+    return next;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."process_club_lifecycle"() OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."process_upcoming_leases"() RETURNS TABLE("checked_count" integer, "activated_count" integer, "skipped_count" integer, "failed_count" integer)
     LANGUAGE "plpgsql"
     SET "search_path" TO ''
@@ -2806,6 +5889,141 @@ $$;
 
 
 ALTER FUNCTION "public"."process_upcoming_leases"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."publish_club_post"("p_club_id" "uuid", "p_title" "text", "p_body" "text") RETURNS "uuid"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Identify the current resident.
+
+    v_user_id uuid := auth.uid();
+
+
+    -- Store the newly created post ID.
+
+    v_post_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Lock the club to prevent publishing
+    -- during archiving or deletion.
+
+    perform 1
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an active club and verified membership.
+
+    if not found
+
+        or not public.has_club_access(p_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Validate the optional post title.
+
+    if p_title is not null
+
+        and char_length(trim(p_title)) > 150
+
+    then
+
+        raise exception 'Post titles cannot exceed 150 characters.';
+
+    end if;
+
+
+    -- Require valid post content.
+
+    if p_body is null
+
+        or char_length(trim(p_body))
+            not between 1 and 5000
+
+    then
+
+        raise exception 'Enter a post between 1 and 5000 characters.';
+
+    end if;
+
+
+    -- Create the new discussion post.
+
+    insert into public.club_posts (
+
+        club_id,
+
+        author_id,
+
+        title,
+
+        body
+
+    )
+
+    values (
+
+        p_club_id,
+
+        v_user_id,
+
+        nullif(trim(p_title), ''),
+
+        trim(p_body)
+
+    )
+
+    returning id into v_post_id;
+
+
+    -- Restart the six-month inactivity clock.
+    -- Clear abandonment because a verified
+    -- member is actively participating.
+
+    update public.clubs
+
+    set
+
+        last_activity_at = now(),
+
+        abandoned_at = null
+
+    where id = p_club_id;
+
+
+    -- Return the newly created post ID.
+
+    return v_post_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."publish_club_post"("p_club_id" "uuid", "p_title" "text", "p_body" "text") OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."publish_post"("p_community_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text", "p_image_paths" "text"[] DEFAULT ARRAY[]::"text"[]) RETURNS "uuid"
@@ -3330,6 +6548,252 @@ $$;
 ALTER FUNCTION "public"."renew_my_residency"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) OWNER TO "postgres";
 
 
+CREATE OR REPLACE FUNCTION "public"."restore_club"("p_club_id" "uuid") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Find and lock the selected club.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Only archived clubs can be restored.
+    -- Removed clubs cannot be restored by residents.
+
+    if not found
+
+        or v_club.status <> 'archived'
+
+    then
+
+        raise exception 'Archived club is unavailable.';
+
+    end if;
+
+
+    -- Require verified club leadership.
+
+    if not public.has_club_leadership(p_club_id) then
+
+        raise exception 'Club leadership is required.';
+
+    end if;
+
+
+    -- Reactivate the club and restart
+    -- its six-month inactivity clock.
+
+    update public.clubs
+
+    set
+
+        status = 'active',
+
+        archived_at = null,
+
+        abandoned_at = null,
+
+        last_activity_at = now()
+
+    where id = p_club_id;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."restore_club"("p_club_id" "uuid") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."review_club_membership"("p_club_id" "uuid", "p_user_id" "uuid", "p_approve" boolean) RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+begin
+
+    -- Require the reviewer to be signed in.
+
+    if auth.uid() is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Require an approval or decline decision.
+
+    if p_approve is null then
+
+        raise exception 'Select approve or decline.';
+
+    end if;
+
+
+    -- Find and lock the selected club.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an active private club
+    -- and verified club leadership.
+
+    if not found
+
+        or v_club.status <> 'active'
+
+        or v_club.visibility <> 'private'
+
+        or not public.has_club_leadership(p_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- When approving a request, confirm that
+    -- the applicant still has valid residency.
+
+    if p_approve and not exists (
+
+        select 1
+
+        from public.residencies r
+
+        join public.households h
+            on h.id = r.household_id
+
+        join public.units u
+            on u.id = h.unit_id
+
+        join public.communities c
+            on c.id = u.community_id
+
+        where r.user_id = p_user_id
+
+        and c.id = v_club.community_id
+
+        and r.verification_status = 'verified'
+
+        and r.verified_at is not null
+
+        and r.verified_at <= now()
+
+        and r.moved_out_at is null
+
+        and h.ended_at is null
+
+        and h.started_at <= now()
+
+        and u.is_active = true
+
+        and c.is_active = true
+
+        and public.get_effective_residency_expiration(
+            r.id
+        ) > now()
+
+    ) then
+
+        raise exception 'The applicant no longer has verified residency.';
+
+    end if;
+
+
+    -- Approve or decline the pending request.
+
+    update public.club_memberships
+
+    set
+
+        status = case
+
+            when p_approve then 'active'
+
+            else 'declined'
+
+        end,
+
+        role = 'member',
+
+        joined_at = case
+
+            when p_approve then now()
+
+            else null
+
+        end,
+
+        left_at = null
+
+
+    -- Only change the selected pending request.
+
+    where club_id = p_club_id
+
+    and user_id = p_user_id
+
+    and status = 'pending';
+
+
+    -- Prevent changes to existing active memberships.
+
+    if not found then
+
+        raise exception 'Membership request is unavailable.';
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."review_club_membership"("p_club_id" "uuid", "p_user_id" "uuid", "p_approve" boolean) OWNER TO "postgres";
+
+
 CREATE OR REPLACE FUNCTION "public"."rls_auto_enable"() RETURNS "event_trigger"
     LANGUAGE "plpgsql" SECURITY DEFINER
     SET "search_path" TO 'pg_catalog', 'pg_temp'
@@ -3618,6 +7082,544 @@ $$;
 
 
 ALTER FUNCTION "public"."schedule_my_upcoming_lease"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."search_club_invite_candidates"("p_club_id" "uuid", "p_search" "text") RETURNS TABLE("user_id" "uuid", "display_name" "text", "avatar_url" "text")
+    LANGUAGE "plpgsql" STABLE SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Store the club's community ID.
+
+    v_community_id uuid;
+
+
+    -- Store the cleaned search text.
+
+    v_search text := trim(p_search);
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Require verified club leadership.
+
+    if not public.has_club_leadership(p_club_id) then
+
+        raise exception 'Club leadership is required.';
+
+    end if;
+
+
+    -- Identify the club's community.
+    -- Only active clubs can send invitations.
+
+    select c.community_id
+
+    into v_community_id
+
+    from public.clubs c
+
+    where c.id = p_club_id
+
+    and c.status = 'active';
+
+
+    if not found then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Require at least two search characters.
+    -- Prevent unrestricted resident listings.
+
+    if v_search is null
+
+        or char_length(v_search) not between 2 and 80
+
+    then
+
+        return;
+
+    end if;
+
+
+    -- Retrieve eligible residents.
+
+    return query
+
+    select
+
+        p.id,
+
+        coalesce(
+
+            nullif(trim(p.display_name), ''),
+
+            p.first_name || ' ' ||
+                left(p.last_name, 1) || '.'
+
+        ),
+
+        p.avatar_url
+
+    from public.profiles p
+
+
+    -- Exclude the resident performing the search.
+
+    where p.id <> auth.uid()
+
+
+    -- Only include verified residents
+    -- from the same apartment community.
+
+    and public.user_has_community_access(
+
+        p.id,
+
+        v_community_id
+
+    )
+
+
+    -- Search only publicly displayed names.
+    -- Treat search characters as literal text.
+
+    and strpos(
+
+        lower(
+
+            coalesce(
+
+                nullif(trim(p.display_name), ''),
+
+                p.first_name || ' ' ||
+                    left(p.last_name, 1) || '.'
+
+            )
+
+        ),
+
+        lower(v_search)
+
+    ) > 0
+
+
+    -- Exclude existing active members,
+    -- pending applicants, and outstanding invitations.
+
+    and not exists (
+
+        select 1
+
+        from public.club_memberships m
+
+        where m.club_id = p_club_id
+
+        and m.user_id = p.id
+
+        and m.status in (
+
+            'active',
+
+            'pending',
+
+            'invited'
+
+        )
+
+    )
+
+
+    -- Sort results alphabetically.
+
+    order by
+
+        lower(
+
+            coalesce(
+
+                nullif(trim(p.display_name), ''),
+
+                p.first_name || ' ' ||
+                    left(p.last_name, 1) || '.'
+
+            )
+
+        ),
+
+        p.id
+
+
+    -- Limit the number of returned residents.
+
+    limit 20;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."search_club_invite_candidates"("p_club_id" "uuid", "p_search" "text") OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."set_club_co_creator"("p_club_id" "uuid", "p_user_id" "uuid", "p_promote" boolean) RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    -- Identify the current resident.
+
+    v_user_id uuid := auth.uid();
+
+    -- Store the selected club.
+
+    v_club public.clubs%rowtype;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if v_user_id is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Require a promotion or demotion decision.
+
+    if p_promote is null then
+
+        raise exception 'Select a valid leadership action.';
+
+    end if;
+
+
+    -- Prevent creators from changing their own role.
+
+    if p_user_id is null or p_user_id = v_user_id then
+
+        raise exception 'Select another club member.';
+
+    end if;
+
+
+    -- Find and lock the selected club.
+
+    select *
+
+    into v_club
+
+    from public.clubs
+
+    where id = p_club_id
+
+    for update;
+
+
+    -- Require an active club.
+
+    if not found
+
+        or v_club.status <> 'active'
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Require verified club membership.
+
+    if not public.has_club_access(p_club_id) then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Only the current creator can appoint
+    -- or demote co-creators.
+
+    if not exists (
+
+        select 1
+
+        from public.club_memberships
+
+        where club_id = p_club_id
+
+        and user_id = v_user_id
+
+        and role = 'creator'
+
+        and status = 'active'
+
+    ) then
+
+        raise exception 'Only the club creator can manage co-creators.';
+
+    end if;
+
+
+    -- Before promoting a member, confirm
+    -- that their residency is still verified.
+
+    if p_promote and not exists (
+
+        select 1
+
+        from public.residencies r
+
+        join public.households h
+            on h.id = r.household_id
+
+        join public.units u
+            on u.id = h.unit_id
+
+        join public.communities c
+            on c.id = u.community_id
+
+        where r.user_id = p_user_id
+
+        and c.id = v_club.community_id
+
+        and r.verification_status = 'verified'
+
+        and r.verified_at is not null
+
+        and r.verified_at <= now()
+
+        and r.moved_out_at is null
+
+        and h.ended_at is null
+
+        and h.started_at <= now()
+
+        and u.is_active = true
+
+        and c.is_active = true
+
+        and public.get_effective_residency_expiration(
+            r.id
+        ) > now()
+
+    ) then
+
+        raise exception 'The member must have verified residency.';
+
+    end if;
+
+
+    -- Promote or demote the selected member.
+
+    update public.club_memberships
+
+    set role = case
+
+        when p_promote then 'co_creator'
+
+        else 'member'
+
+    end
+
+    where club_id = p_club_id
+
+    and user_id = p_user_id
+
+    and status = 'active'
+
+    and role = case
+
+        when p_promote then 'member'
+
+        else 'co_creator'
+
+    end;
+
+
+    -- Prevent changes to ineligible memberships.
+
+    if not found then
+
+        raise exception 'Member is unavailable for this leadership change.';
+
+    end if;
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."set_club_co_creator"("p_club_id" "uuid", "p_user_id" "uuid", "p_promote" boolean) OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."set_club_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") RETURNS "void"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO ''
+    AS $$
+
+declare
+
+    v_club_id uuid;
+
+begin
+
+    -- Require the resident to be signed in.
+
+    if auth.uid() is null then
+
+        raise exception 'You must be signed in.';
+
+    end if;
+
+
+    -- Validate the selected reaction.
+    -- Null means remove the existing reaction.
+
+    if p_reaction_type is not null
+
+        and p_reaction_type not in ('like', 'dislike')
+
+    then
+
+        raise exception 'Invalid reaction.';
+
+    end if;
+
+
+    -- Identify the club associated with the post.
+
+    select cp.club_id
+
+    into v_club_id
+
+    from public.club_posts cp
+
+    where cp.id = p_post_id
+
+    and cp.deleted_at is null;
+
+
+    if not found then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+
+    -- Lock the club before changing reactions.
+
+    perform 1
+
+    from public.clubs
+
+    where id = v_club_id
+
+    for update;
+
+
+    -- Require active club membership.
+
+    if not found
+
+        or not public.has_club_access(v_club_id)
+
+    then
+
+        raise exception 'Club is unavailable.';
+
+    end if;
+
+
+    -- Confirm the post is still available.
+
+    perform 1
+
+    from public.club_posts
+
+    where id = p_post_id
+
+    and deleted_at is null
+
+    for update;
+
+
+    if not found then
+
+        raise exception 'Post is unavailable.';
+
+    end if;
+
+
+    -- Remove the resident's reaction.
+
+    if p_reaction_type is null then
+
+        delete from public.club_post_reactions
+
+        where post_id = p_post_id
+
+        and user_id = auth.uid();
+
+        return;
+
+    end if;
+
+
+    -- Create or replace the resident's reaction.
+
+    insert into public.club_post_reactions (
+
+        post_id,
+
+        user_id,
+
+        reaction_type
+
+    )
+
+    values (
+
+        p_post_id,
+
+        auth.uid(),
+
+        p_reaction_type
+
+    )
+
+    on conflict (post_id, user_id)
+
+    do update set
+
+        reaction_type = excluded.reaction_type;
+
+
+    -- Reactions do not reset the inactivity clock.
+
+end;
+
+$$;
+
+
+ALTER FUNCTION "public"."set_club_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."set_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") RETURNS "void"
@@ -3946,6 +7948,58 @@ $$;
 
 
 ALTER FUNCTION "public"."set_updated_at"() OWNER TO "postgres";
+
+
+CREATE OR REPLACE FUNCTION "public"."user_has_community_access"("p_user_id" "uuid", "p_community_id" "uuid") RETURNS boolean
+    LANGUAGE "sql" STABLE
+    SET "search_path" TO ''
+    AS $$
+
+    select exists (
+
+        select 1
+
+        from public.residencies r
+
+        join public.households h
+            on h.id = r.household_id
+
+        join public.units u
+            on u.id = h.unit_id
+
+        join public.communities c
+            on c.id = u.community_id
+
+        where r.user_id = p_user_id
+
+        and c.id = p_community_id
+
+        and r.verification_status = 'verified'
+
+        and r.verified_at is not null
+
+        and r.verified_at <= now()
+
+        and r.moved_out_at is null
+
+        and h.ended_at is null
+
+        and h.started_at <= now()
+
+        and u.is_active = true
+
+        and c.is_active = true
+
+        and public.get_effective_residency_expiration(
+            r.id
+        ) > now()
+
+    );
+
+$$;
+
+
+ALTER FUNCTION "public"."user_has_community_access"("p_user_id" "uuid", "p_community_id" "uuid") OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."validate_comment_reply"() RETURNS "trigger"
@@ -4310,6 +8364,121 @@ SET default_tablespace = '';
 SET default_table_access_method = "heap";
 
 
+CREATE TABLE IF NOT EXISTS "public"."club_events" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "club_id" "uuid" NOT NULL,
+    "created_by" "uuid" NOT NULL,
+    "title" "text" NOT NULL,
+    "description" "text",
+    "location" "text",
+    "starts_at" timestamp with time zone NOT NULL,
+    "ends_at" timestamp with time zone,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "cancelled_at" timestamp with time zone,
+    CONSTRAINT "valid_club_event_dates" CHECK ((("ends_at" IS NULL) OR ("ends_at" > "starts_at"))),
+    CONSTRAINT "valid_club_event_description" CHECK ((("description" IS NULL) OR ("char_length"("description") <= 5000))),
+    CONSTRAINT "valid_club_event_location" CHECK ((("location" IS NULL) OR ("char_length"("location") <= 300))),
+    CONSTRAINT "valid_club_event_title" CHECK ((("char_length"(TRIM(BOTH FROM "title")) >= 1) AND ("char_length"(TRIM(BOTH FROM "title")) <= 150)))
+);
+
+
+ALTER TABLE "public"."club_events" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."club_memberships" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "club_id" "uuid" NOT NULL,
+    "user_id" "uuid" NOT NULL,
+    "role" "text" DEFAULT 'member'::"text" NOT NULL,
+    "status" "text" DEFAULT 'pending'::"text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "joined_at" timestamp with time zone,
+    "left_at" timestamp with time zone,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "invited_by" "uuid",
+    CONSTRAINT "active_club_membership_has_join_date" CHECK ((("status" <> 'active'::"text") OR (("joined_at" IS NOT NULL) AND ("left_at" IS NULL)))),
+    CONSTRAINT "valid_club_member_role" CHECK (("role" = ANY (ARRAY['creator'::"text", 'co_creator'::"text", 'member'::"text"]))),
+    CONSTRAINT "valid_club_membership_status" CHECK (("status" = ANY (ARRAY['pending'::"text", 'invited'::"text", 'active'::"text", 'declined'::"text", 'left'::"text", 'removed'::"text"])))
+);
+
+
+ALTER TABLE "public"."club_memberships" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."club_post_comments" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "post_id" "uuid" NOT NULL,
+    "author_id" "uuid" DEFAULT "auth"."uid"() NOT NULL,
+    "parent_comment_id" "uuid",
+    "body" "text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "deleted_at" timestamp with time zone,
+    CONSTRAINT "club_comment_not_own_parent" CHECK (("parent_comment_id" <> "id")),
+    CONSTRAINT "valid_club_comment_body" CHECK ((("char_length"(TRIM(BOTH FROM "body")) >= 1) AND ("char_length"(TRIM(BOTH FROM "body")) <= 2000)))
+);
+
+
+ALTER TABLE "public"."club_post_comments" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."club_post_reactions" (
+    "post_id" "uuid" NOT NULL,
+    "user_id" "uuid" NOT NULL,
+    "reaction_type" "text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    CONSTRAINT "valid_club_post_reaction" CHECK (("reaction_type" = ANY (ARRAY['like'::"text", 'dislike'::"text"])))
+);
+
+
+ALTER TABLE "public"."club_post_reactions" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."club_posts" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "club_id" "uuid" NOT NULL,
+    "author_id" "uuid" DEFAULT "auth"."uid"() NOT NULL,
+    "title" "text",
+    "body" "text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "deleted_at" timestamp with time zone,
+    "deletion_reason" "text",
+    CONSTRAINT "valid_club_post_body" CHECK ((("char_length"(TRIM(BOTH FROM "body")) >= 1) AND ("char_length"(TRIM(BOTH FROM "body")) <= 5000))),
+    CONSTRAINT "valid_club_post_deletion" CHECK (((("deleted_at" IS NULL) AND ("deletion_reason" IS NULL)) OR (("deleted_at" IS NOT NULL) AND ("deletion_reason" IS NOT NULL) AND ("deletion_reason" = ANY (ARRAY['author_deleted'::"text", 'leader_removed'::"text", 'admin_removed'::"text"]))))),
+    CONSTRAINT "valid_club_post_title" CHECK ((("title" IS NULL) OR (("char_length"(TRIM(BOTH FROM "title")) >= 1) AND ("char_length"(TRIM(BOTH FROM "title")) <= 150))))
+);
+
+
+ALTER TABLE "public"."club_posts" OWNER TO "postgres";
+
+
+CREATE TABLE IF NOT EXISTS "public"."clubs" (
+    "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
+    "community_id" "uuid" NOT NULL,
+    "created_by" "uuid" NOT NULL,
+    "name" "text" NOT NULL,
+    "description" "text",
+    "cover_image_path" "text",
+    "visibility" "text" DEFAULT 'public'::"text" NOT NULL,
+    "status" "text" DEFAULT 'active'::"text" NOT NULL,
+    "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "last_activity_at" timestamp with time zone DEFAULT "now"() NOT NULL,
+    "archived_at" timestamp with time zone,
+    "abandoned_at" timestamp with time zone,
+    CONSTRAINT "valid_club_description" CHECK ((("description" IS NULL) OR ("char_length"("description") <= 2000))),
+    CONSTRAINT "valid_club_name" CHECK ((("char_length"(TRIM(BOTH FROM "name")) >= 1) AND ("char_length"(TRIM(BOTH FROM "name")) <= 100))),
+    CONSTRAINT "valid_club_status" CHECK (("status" = ANY (ARRAY['active'::"text", 'archived'::"text", 'removed'::"text"]))),
+    CONSTRAINT "valid_club_visibility" CHECK (("visibility" = ANY (ARRAY['public'::"text", 'private'::"text", 'hidden'::"text"])))
+);
+
+
+ALTER TABLE "public"."clubs" OWNER TO "postgres";
+
+
 CREATE TABLE IF NOT EXISTS "public"."communities" (
     "id" "uuid" DEFAULT "gen_random_uuid"() NOT NULL,
     "name" "text" NOT NULL,
@@ -4530,6 +8699,36 @@ CREATE TABLE IF NOT EXISTS "public"."units" (
 ALTER TABLE "public"."units" OWNER TO "postgres";
 
 
+ALTER TABLE ONLY "public"."club_events"
+    ADD CONSTRAINT "club_events_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."club_memberships"
+    ADD CONSTRAINT "club_memberships_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."club_post_comments"
+    ADD CONSTRAINT "club_post_comments_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."club_post_reactions"
+    ADD CONSTRAINT "club_post_reactions_pkey" PRIMARY KEY ("post_id", "user_id");
+
+
+
+ALTER TABLE ONLY "public"."club_posts"
+    ADD CONSTRAINT "club_posts_pkey" PRIMARY KEY ("id");
+
+
+
+ALTER TABLE ONLY "public"."clubs"
+    ADD CONSTRAINT "clubs_pkey" PRIMARY KEY ("id");
+
+
+
 ALTER TABLE ONLY "public"."communities"
     ADD CONSTRAINT "communities_pkey" PRIMARY KEY ("id");
 
@@ -4600,6 +8799,16 @@ ALTER TABLE ONLY "public"."residency_upcoming_leases"
 
 
 
+ALTER TABLE ONLY "public"."club_memberships"
+    ADD CONSTRAINT "unique_club_membership" UNIQUE ("club_id", "user_id");
+
+
+
+ALTER TABLE ONLY "public"."club_post_comments"
+    ADD CONSTRAINT "unique_club_post_comment" UNIQUE ("post_id", "id");
+
+
+
 ALTER TABLE ONLY "public"."post_comments"
     ADD CONSTRAINT "unique_comment_per_post" UNIQUE ("post_id", "id");
 
@@ -4617,6 +8826,54 @@ ALTER TABLE ONLY "public"."units"
 
 ALTER TABLE ONLY "public"."units"
     ADD CONSTRAINT "units_pkey" PRIMARY KEY ("id");
+
+
+
+CREATE INDEX "club_events_date_idx" ON "public"."club_events" USING "btree" ("club_id", "starts_at");
+
+
+
+CREATE INDEX "club_memberships_club_status_idx" ON "public"."club_memberships" USING "btree" ("club_id", "status");
+
+
+
+CREATE INDEX "club_memberships_leadership_idx" ON "public"."club_memberships" USING "btree" ("club_id", "role") WHERE ("status" = 'active'::"text");
+
+
+
+CREATE INDEX "club_memberships_user_status_idx" ON "public"."club_memberships" USING "btree" ("user_id", "status");
+
+
+
+CREATE INDEX "club_post_comments_author_idx" ON "public"."club_post_comments" USING "btree" ("author_id");
+
+
+
+CREATE INDEX "club_post_comments_idx" ON "public"."club_post_comments" USING "btree" ("post_id", "parent_comment_id", "created_at");
+
+
+
+CREATE INDEX "club_post_reactions_count_idx" ON "public"."club_post_reactions" USING "btree" ("post_id", "reaction_type");
+
+
+
+CREATE INDEX "club_posts_author_idx" ON "public"."club_posts" USING "btree" ("author_id");
+
+
+
+CREATE INDEX "club_posts_feed_idx" ON "public"."club_posts" USING "btree" ("club_id", "created_at" DESC, "id" DESC) WHERE ("deleted_at" IS NULL);
+
+
+
+CREATE INDEX "clubs_abandonment_idx" ON "public"."clubs" USING "btree" ("abandoned_at") WHERE ("abandoned_at" IS NOT NULL);
+
+
+
+CREATE INDEX "clubs_community_status_idx" ON "public"."clubs" USING "btree" ("community_id", "status", "visibility");
+
+
+
+CREATE INDEX "clubs_inactivity_idx" ON "public"."clubs" USING "btree" ("last_activity_at") WHERE ("status" = 'active'::"text");
 
 
 
@@ -4668,6 +8925,30 @@ CREATE INDEX "upcoming_lease_start_date_idx" ON "public"."residency_upcoming_lea
 
 
 
+CREATE OR REPLACE TRIGGER "club_events_set_updated_at" BEFORE UPDATE ON "public"."club_events" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "club_memberships_set_updated_at" BEFORE UPDATE ON "public"."club_memberships" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "club_post_comments_set_updated_at" BEFORE UPDATE ON "public"."club_post_comments" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "club_post_reactions_set_updated_at" BEFORE UPDATE ON "public"."club_post_reactions" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "club_posts_set_updated_at" BEFORE UPDATE ON "public"."club_posts" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
+CREATE OR REPLACE TRIGGER "clubs_set_updated_at" BEFORE UPDATE ON "public"."clubs" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
+
+
+
 CREATE OR REPLACE TRIGGER "post_comments_set_updated_at" BEFORE UPDATE ON "public"."post_comments" FOR EACH ROW EXECUTE FUNCTION "public"."set_updated_at"();
 
 
@@ -4685,6 +8966,71 @@ CREATE OR REPLACE TRIGGER "profiles_set_updated_at" BEFORE UPDATE ON "public"."p
 
 
 CREATE OR REPLACE TRIGGER "validate_post_comment_reply" BEFORE INSERT ON "public"."post_comments" FOR EACH ROW EXECUTE FUNCTION "public"."validate_comment_reply"();
+
+
+
+ALTER TABLE ONLY "public"."club_events"
+    ADD CONSTRAINT "club_events_club_id_fkey" FOREIGN KEY ("club_id") REFERENCES "public"."clubs"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."club_events"
+    ADD CONSTRAINT "club_events_created_by_fkey" FOREIGN KEY ("created_by") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."club_memberships"
+    ADD CONSTRAINT "club_memberships_club_id_fkey" FOREIGN KEY ("club_id") REFERENCES "public"."clubs"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."club_memberships"
+    ADD CONSTRAINT "club_memberships_invited_by_fkey" FOREIGN KEY ("invited_by") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."club_memberships"
+    ADD CONSTRAINT "club_memberships_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."club_post_comments"
+    ADD CONSTRAINT "club_post_comments_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."club_post_comments"
+    ADD CONSTRAINT "club_post_comments_post_id_fkey" FOREIGN KEY ("post_id") REFERENCES "public"."club_posts"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."club_post_reactions"
+    ADD CONSTRAINT "club_post_reactions_post_id_fkey" FOREIGN KEY ("post_id") REFERENCES "public"."club_posts"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."club_post_reactions"
+    ADD CONSTRAINT "club_post_reactions_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."club_posts"
+    ADD CONSTRAINT "club_posts_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "public"."profiles"("id");
+
+
+
+ALTER TABLE ONLY "public"."club_posts"
+    ADD CONSTRAINT "club_posts_club_id_fkey" FOREIGN KEY ("club_id") REFERENCES "public"."clubs"("id") ON DELETE CASCADE;
+
+
+
+ALTER TABLE ONLY "public"."clubs"
+    ADD CONSTRAINT "clubs_community_id_fkey" FOREIGN KEY ("community_id") REFERENCES "public"."communities"("id");
+
+
+
+ALTER TABLE ONLY "public"."clubs"
+    ADD CONSTRAINT "clubs_created_by_fkey" FOREIGN KEY ("created_by") REFERENCES "public"."profiles"("id");
 
 
 
@@ -4778,8 +9124,17 @@ ALTER TABLE ONLY "public"."units"
 
 
 
+ALTER TABLE ONLY "public"."club_post_comments"
+    ADD CONSTRAINT "valid_club_comment_parent" FOREIGN KEY ("post_id", "parent_comment_id") REFERENCES "public"."club_post_comments"("post_id", "id") ON DELETE CASCADE;
+
+
+
 ALTER TABLE ONLY "public"."post_comments"
     ADD CONSTRAINT "valid_parent_comment" FOREIGN KEY ("post_id", "parent_comment_id") REFERENCES "public"."post_comments"("post_id", "id");
+
+
+
+CREATE POLICY "Members can view club posts" ON "public"."club_posts" FOR SELECT TO "authenticated" USING ((("deleted_at" IS NULL) AND "public"."has_club_membership"("club_id")));
 
 
 
@@ -4790,6 +9145,10 @@ CREATE POLICY "Residents can create community comments" ON "public"."post_commen
 
 
 CREATE POLICY "Residents can create community posts" ON "public"."posts" FOR INSERT TO "authenticated" WITH CHECK ((("author_id" = ( SELECT "auth"."uid"() AS "uid")) AND ("deleted_at" IS NULL) AND ("deletion_reason" IS NULL) AND "public"."has_community_access"("community_id")));
+
+
+
+CREATE POLICY "Residents can discover eligible clubs" ON "public"."clubs" FOR SELECT TO "authenticated" USING ("public"."can_discover_club"("id"));
 
 
 
@@ -4806,6 +9165,10 @@ CREATE POLICY "Residents can view community post images" ON "public"."post_image
 
 
 CREATE POLICY "Residents can view community posts" ON "public"."posts" FOR SELECT TO "authenticated" USING ((("deleted_at" IS NULL) AND "public"."has_community_access"("community_id")));
+
+
+
+CREATE POLICY "Residents can view their own club memberships" ON "public"."club_memberships" FOR SELECT TO "authenticated" USING ((("user_id" = ( SELECT "auth"."uid"() AS "uid")) AND "public"."can_discover_club"("club_id")));
 
 
 
@@ -4845,6 +9208,24 @@ CREATE POLICY "Users can view their own residencies" ON "public"."residencies" F
 
 CREATE POLICY "Users can view their own unit" ON "public"."units" FOR SELECT TO "authenticated" USING ("public"."has_residential_access"(NULL::"uuid", "id"));
 
+
+
+ALTER TABLE "public"."club_events" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."club_memberships" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."club_post_comments" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."club_post_reactions" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."club_posts" ENABLE ROW LEVEL SECURITY;
+
+
+ALTER TABLE "public"."clubs" ENABLE ROW LEVEL SECURITY;
 
 
 ALTER TABLE "public"."communities" ENABLE ROW LEVEL SECURITY;
@@ -4909,6 +9290,46 @@ REVOKE ALL ON FUNCTION "public"."calculate_residency_expiration"("p_lease_type" 
 
 
 
+REVOKE ALL ON FUNCTION "public"."can_discover_club"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."can_discover_club"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."cancel_club_event"("p_event_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."cancel_club_event"("p_event_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."claim_club_leadership"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."claim_club_leadership"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."create_club"("p_community_id" "uuid", "p_name" "text", "p_description" "text", "p_visibility" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."create_club"("p_community_id" "uuid", "p_name" "text", "p_description" "text", "p_visibility" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."create_club_comment"("p_post_id" "uuid", "p_body" "text", "p_parent_comment_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."create_club_comment"("p_post_id" "uuid", "p_body" "text", "p_parent_comment_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."create_club_event"("p_club_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."create_club_event"("p_club_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."delete_my_club_comment"("p_comment_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."delete_my_club_comment"("p_comment_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."delete_my_club_post"("p_post_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."delete_my_club_post"("p_post_id" "uuid") TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."delete_my_comment"("p_comment_id" "uuid") TO "authenticated";
 
@@ -4919,6 +9340,26 @@ GRANT ALL ON FUNCTION "public"."delete_my_post"("p_post_id" "uuid") TO "authenti
 
 
 
+REVOKE ALL ON FUNCTION "public"."edit_club"("p_club_id" "uuid", "p_name" "text", "p_description" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."edit_club"("p_club_id" "uuid", "p_name" "text", "p_description" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."edit_club_event"("p_event_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."edit_club_event"("p_event_id" "uuid", "p_title" "text", "p_description" "text", "p_location" "text", "p_starts_at" timestamp with time zone, "p_ends_at" timestamp with time zone) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."edit_my_club_comment"("p_comment_id" "uuid", "p_body" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."edit_my_club_comment"("p_comment_id" "uuid", "p_body" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."edit_my_club_post"("p_post_id" "uuid", "p_title" "text", "p_body" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."edit_my_club_post"("p_post_id" "uuid", "p_title" "text", "p_body" "text") TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body" "text") TO "authenticated";
 
@@ -4926,6 +9367,31 @@ GRANT ALL ON FUNCTION "public"."edit_my_comment"("p_comment_id" "uuid", "p_body"
 
 REVOKE ALL ON FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."edit_my_post"("p_post_id" "uuid", "p_category" "text", "p_title" "text", "p_body" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."get_club_events"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_club_events"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."get_club_feed"("p_club_id" "uuid", "p_limit" integer, "p_offset" integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_club_feed"("p_club_id" "uuid", "p_limit" integer, "p_offset" integer) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."get_club_members"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_club_members"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."get_club_post_comments"("p_post_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_club_post_comments"("p_post_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."get_community_clubs"("p_community_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."get_community_clubs"("p_community_id" "uuid") TO "authenticated";
 
 
 
@@ -4958,6 +9424,21 @@ GRANT ALL ON FUNCTION "public"."get_post_comments"("p_post_id" "uuid") TO "authe
 
 
 
+REVOKE ALL ON FUNCTION "public"."has_club_access"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."has_club_access"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."has_club_leadership"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."has_club_leadership"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."has_club_membership"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."has_club_membership"("p_club_id" "uuid") TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."has_community_access"("p_community_id" "uuid") FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."has_community_access"("p_community_id" "uuid") TO "authenticated";
 
@@ -4968,7 +9449,31 @@ GRANT ALL ON FUNCTION "public"."has_residential_access"("p_household_id" "uuid",
 
 
 
+REVOKE ALL ON FUNCTION "public"."invite_to_club"("p_club_id" "uuid", "p_user_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."invite_to_club"("p_club_id" "uuid", "p_user_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."join_club"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."join_club"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."leave_club"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."leave_club"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."process_club_lifecycle"() FROM PUBLIC;
+
+
+
 REVOKE ALL ON FUNCTION "public"."process_upcoming_leases"() FROM PUBLIC;
+
+
+
+REVOKE ALL ON FUNCTION "public"."publish_club_post"("p_club_id" "uuid", "p_title" "text", "p_body" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."publish_club_post"("p_club_id" "uuid", "p_title" "text", "p_body" "text") TO "authenticated";
 
 
 
@@ -4982,8 +9487,33 @@ GRANT ALL ON FUNCTION "public"."renew_my_residency"("p_residency_id" "uuid", "p_
 
 
 
+REVOKE ALL ON FUNCTION "public"."restore_club"("p_club_id" "uuid") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."restore_club"("p_club_id" "uuid") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."review_club_membership"("p_club_id" "uuid", "p_user_id" "uuid", "p_approve" boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."review_club_membership"("p_club_id" "uuid", "p_user_id" "uuid", "p_approve" boolean) TO "authenticated";
+
+
+
 REVOKE ALL ON FUNCTION "public"."schedule_my_upcoming_lease"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION "public"."schedule_my_upcoming_lease"("p_residency_id" "uuid", "p_lease_type" "text", "p_lease_start_date" "date", "p_lease_end_date" "date", "p_confirm_occupancy" boolean) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."search_club_invite_candidates"("p_club_id" "uuid", "p_search" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."search_club_invite_candidates"("p_club_id" "uuid", "p_search" "text") TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."set_club_co_creator"("p_club_id" "uuid", "p_user_id" "uuid", "p_promote" boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."set_club_co_creator"("p_club_id" "uuid", "p_user_id" "uuid", "p_promote" boolean) TO "authenticated";
+
+
+
+REVOKE ALL ON FUNCTION "public"."set_club_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") FROM PUBLIC;
+GRANT ALL ON FUNCTION "public"."set_club_post_reaction"("p_post_id" "uuid", "p_reaction_type" "text") TO "authenticated";
 
 
 
@@ -4997,11 +9527,95 @@ GRANT ALL ON FUNCTION "public"."set_post_removal_vote"("p_post_id" "uuid", "p_vo
 
 
 
+REVOKE ALL ON FUNCTION "public"."user_has_community_access"("p_user_id" "uuid", "p_community_id" "uuid") FROM PUBLIC;
+
+
+
 REVOKE ALL ON FUNCTION "public"."validate_comment_reply"() FROM PUBLIC;
 
 
 
 REVOKE ALL ON FUNCTION "public"."validate_upcoming_lease"("p_current_lease_type" "text", "p_current_lease_start_date" "date", "p_current_lease_end_date" "date", "p_current_verification_expires_at" timestamp with time zone, "p_new_lease_type" "text", "p_new_lease_start_date" "date", "p_new_lease_end_date" "date", "p_confirmed_at" timestamp with time zone) FROM PUBLIC;
+
+
+
+GRANT SELECT("id") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("club_id") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("user_id") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("role") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("status") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("created_at") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("joined_at") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT("left_at") ON TABLE "public"."club_memberships" TO "authenticated";
+
+
+
+GRANT SELECT ON TABLE "public"."club_posts" TO "authenticated";
+
+
+
+GRANT SELECT("id") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("community_id") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("created_by") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("name") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("description") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("cover_image_path") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("visibility") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("status") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("created_at") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("last_activity_at") ON TABLE "public"."clubs" TO "authenticated";
+
+
+
+GRANT SELECT("archived_at") ON TABLE "public"."clubs" TO "authenticated";
 
 
 
